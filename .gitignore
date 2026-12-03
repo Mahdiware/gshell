@@ -1,0 +1,59 @@
+# Compiled objects and binaries
+*.o
+*.a
+*.so
+*.so.*
+*.out
+/gshell
+/tests/test_runner
+
+# Compiler dependency files and coverage data
+*.d
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+
+# Debugging and core dumps
+*.core
+core
+core.*
+
+# Test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+
+# Build directories
+build/
+dist/
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating systems
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.log
+*.orig
+*.rej
+
+# Local GShell state. Never commit tokens, keys or account databases.
+/config.json
+/credentials.json
+/accounts/
+/id_rsa
+/id_rsa.pub
+/id_rsa.*
+*.pem
+*.key

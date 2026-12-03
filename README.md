@@ -1,0 +1,336 @@
+# GShell
+
+GShell is a command-line client for Google Cloud Shell. It opens an interactive
+SSH session, runs a command remotely, or copies files with SFTP. It keeps
+several Google accounts on the local machine and lets you choose which one to
+use for each invocation.
+
+GShell is a single C executable for Linux. It uses libcurl for HTTPS, OpenSSL
+for key generation and hashing, and libssh2 for SSH and SFTP. No language
+runtime is required.
+
+## Features
+
+- Interactive Google sign-in with PKCE and one token file per account.
+- Multi-account selection with a typed, case-insensitive filter.
+- Interactive Cloud Shell session with a raw terminal and window resizing.
+- One-shot remote commands with `gshell run`.
+- Uploads and downloads with `gshell cp`, including recursive, sync, expand
+  and dry-run modes.
+- Saved project selection, environment status and an `sshfs` command printer.
+- Completion scripts for bash, zsh, fish and PowerShell.
+- Credentials and private keys written with restrictive file permissions.
+
+## Requirements
+
+- Linux or another POSIX system
+- A C11 compiler (GCC or Clang)
+- `pkg-config`
+- Development headers for libcurl, OpenSSL, libssh2 and zlib
+- pthreads and libm
+
+On Debian or Ubuntu:
+
+```sh
+sudo apt install build-essential pkg-config libcurl4-openssl-dev \
+    libssl-dev libssh2-1-dev zlib1g-dev
+```
+
+Python 3 is optional. It is only needed to run the PTY-based selector tests.
+`sshfs` and FUSE are needed only if you intend to use the command printed by
+`gshell get-mount-command`.
+
+## Installation
+
+Build from source and install the resulting binary:
+
+```sh
+make
+sudo make install
+```
+
+`make install` copies `gshell` to `$(PREFIX)/bin`, with `PREFIX` defaulting to
+`/usr/local`. To install into your home directory instead:
+
+```sh
+make install PREFIX="$HOME/.local"
+```
+
+Make sure the install directory is on your `PATH`.
+
+## Build from source
+
+```sh
+make            # release build (-O2), produces ./gshell
+make debug      # debug build (-g -O0)
+make clean      # remove generated objects and binaries
+make test       # unit tests plus PTY selector tests
+```
+
+The Makefile discovers libcurl, OpenSSL and libssh2 through `pkg-config`. It
+also accepts the usual `CC`, `CPPFLAGS`, `LDFLAGS` and `CFLAGS` overrides.
+
+## Quick start
+
+Sign in once, then use any of the commands below:
+
+```sh
+gshell auth login
+gshell                            # choose an account and open a session
+gshell run "git status"
+gshell status
+gshell cp ./project remote:~/
+```
+
+## Authentication
+
+`gshell auth login` prints a Google sign-in URL. Open it in a browser, finish
+the sign-in, and paste the verification code back into the terminal. The
+tokens are exchanged with PKCE and saved locally.
+
+Related commands:
+
+```sh
+gshell auth status                # show the active account
+gshell auth logout                # revoke tokens and remove local credentials
+```
+
+Tokens are stored in `$XDG_CONFIG_HOME/gshell/accounts/` when that variable is
+set, otherwise in `$HOME/.config/gshell/accounts/`. Each account has its own
+JSON token file with mode `0600`; the directory is created with mode `0700`.
+An older single-account `credentials.json` is imported the first time GShell
+runs. Token contents are never printed by the CLI.
+
+`gshell auth login` and `gshell auth logout` require access to Google's OAuth
+endpoints. The other commands need a valid saved token.
+
+## Multi-account management
+
+```sh
+gshell accounts list                  # list registered accounts
+gshell accounts add                   # sign in and register another account
+gshell accounts add developer@gmail.com
+gshell accounts default developer     # change the default account
+gshell accounts remove developer      # remove an account after confirmation
+```
+
+Accounts are identified by their complete email address. An unambiguous email
+prefix also works where an account argument is accepted. The default account
+is listed first and is selected automatically when only one account exists.
+
+With several accounts and no explicit choice, commands that need a Cloud
+Shell connection open an interactive selector:
+
+```
+? Choose Google account: mahdiware  [Use arrows to move, type to filter]
+> mahdiware@gmail.com
+  mahdiware@googlemail.com
+```
+
+The filter is typed in the prompt and results update on every keystroke. Use
+Up and Down to move, Backspace to edit the filter, Ctrl+U to clear it, Enter
+to confirm, and Ctrl+C or Esc to cancel. Filtering is case-insensitive.
+Exactly one result is highlighted, and duplicate registry entries are
+collapsed by account identity.
+
+To skip the selector, name the account explicitly. Both forms work as global
+flags, before or after a command:
+
+```sh
+gshell -a developer
+gshell --account developer@gmail.com
+gshell cp -a developer ./project remote:~/
+gshell mahdiware                      # root command positional argument
+```
+
+A unique prefix resolves to one account. If a prefix matches several
+accounts, GShell opens the selector over those matches. An explicit choice
+always wins over the default account. The same resolution is used by the
+session, `cp`, `run`, `status` and `get-mount-command`. Authentication and
+account-management commands use their own arguments instead of the account
+flags.
+
+## Usage
+
+```sh
+gshell [flags] [account]
+gshell <command> [flags] [arguments]
+```
+
+Global flags:
+
+| Flag | Purpose |
+|---|---|
+| `-a`, `--account <email-or-prefix>` | Choose the Google account |
+| `--project <project-id>` | Use a Cloud Shell project for this run |
+| `--verbose` | Show detailed transfer progress |
+| `--no-color` | Disable colored status output |
+| `-h`, `--help` | Show help |
+| `-v`, `--version` | Show the version |
+
+## Command reference
+
+### `gshell`
+
+Opens an interactive SSH session in Cloud Shell. Terminal input is put in raw
+mode while the session is active and restored on exit. The remote window size
+follows local terminal resizes.
+
+### `gshell run <command...>`
+
+Joins the arguments with spaces and runs them in Cloud Shell:
+
+```sh
+gshell run "git status"
+gshell run ls -la
+```
+
+### `gshell cp [flags] <sources...> <dest>`
+
+Copies files between the local machine and Cloud Shell. A `remote:` prefix
+marks the remote side; `~` refers to the remote home directory.
+
+```sh
+gshell cp ./project remote:~/             # upload
+gshell cp remote:~/file.txt ./            # download
+gshell cp -r ./assets remote:~/site/      # recursive upload
+gshell cp --sync ./src remote:~/src/      # copy only files that differ
+gshell cp -n ./file remote:~/             # print the planned transfer only
+gshell cp -e 'remote:~/*.log' ./          # expand remote source patterns
+```
+
+`--recursive` is required when a source is a directory. `--expand` applies to
+remote source patterns. `--sync` compares checksums. `--dry-run` still opens
+the SSH/SFTP connection and reads checksums, but prints the planned transfers
+without changing files.
+
+### `gshell status`
+
+Prints the active account, project, environment state, SSH endpoint and the
+number of registered public keys. It reads the Cloud Shell API; it does not
+open an SSH session.
+
+### `gshell get-mount-command <mount-dir>`
+
+Prints an `sshfs` command that mounts the Cloud Shell home directory at the
+given local path. GShell does not run the command itself.
+
+### `gshell config set project <project-id>` / `gshell config show`
+
+Saves a project ID or prints the value saved in `config.json`. `config show`
+does not show `--project` or `GSHELL_PROJECT`. Project IDs must be 6-30
+characters, start with a lowercase letter, end with a letter or digit, and
+contain only lowercase letters, digits and hyphens.
+
+### `gshell completion <shell>`
+
+Prints a completion script for `bash`, `zsh`, `fish` or `powershell`. For
+example:
+
+```sh
+gshell completion bash > ~/.local/share/bash-completion/completions/gshell
+gshell completion fish > ~/.config/fish/completions/gshell.fish
+```
+
+The leaf commands also accept `--no-descriptions` for shorter completions.
+
+`gshell help [command]`, `--help` and `--version` print the built-in CLI help
+and version information.
+
+## Configuration
+
+Project selection is resolved in this order:
+
+1. `--project <project-id>`
+2. `GSHELL_PROJECT`
+3. `$XDG_CONFIG_HOME/gshell/config.json`, or
+   `$HOME/.config/gshell/config.json` when `XDG_CONFIG_HOME` is not set
+
+Other environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `XDG_CONFIG_HOME` | Base directory for GShell's configuration |
+| `HOME` | Fallback configuration location |
+| `GSHELL_PROJECT` | Default Cloud Shell project |
+| `NO_COLOR` | Disable colored output |
+| `TERM` | Terminal type; `dumb` disables color |
+| `GSHELL_CLIENT_ID`, `GSHELL_CLIENT_SECRET` | Override the public OAuth client values |
+
+Files GShell writes:
+
+| Path | Mode | Contents |
+|---|---|---|
+| `accounts/accounts.json` | `0600` | Registered emails and default account |
+| `accounts/<encoded-email>.json` | `0600` | One OAuth token per account |
+| `config.json` | `0600` | Saved project |
+| `id_rsa` | `0600` | SSH private key |
+| `id_rsa.pub` | `0644` (subject to umask) | SSH public key |
+
+Paths are relative to `$XDG_CONFIG_HOME/gshell` or `$HOME/.config/gshell`.
+Characters outside letters, digits, `.`, `_` and `-` in an email are
+percent-encoded in the token filename. A legacy `credentials.json`, if
+present, is read once and imported into the per-account store; it is not
+rewritten.
+
+## Testing
+
+```sh
+make test
+```
+
+This runs the C unit tests in `tests/test_runner.c` and the PTY selector tests
+in `tests/test_selector_pty.py`. The tests use temporary configuration
+directories and fake tokens; they do not need or modify real credentials.
+
+You can run the selector tests alone with:
+
+```sh
+python3 tests/test_selector_pty.py ./gshell
+```
+
+Sign-in, token refresh, and successful `status`, `run`, `cp` and SSH sessions
+depend on a live Google account and are not exercised by the automated suite.
+
+## Project structure
+
+```text
+.
+├── .gitignore
+├── LICENSE
+├── Makefile
+├── README.md
+├── include/
+│   └── gshell.h
+├── src/
+│   ├── main.c
+│   ├── auth/          account registry, OAuth and token storage
+│   ├── cli/           command parsing and command implementations
+│   ├── cloud/         Cloud Shell API and SSH key handling
+│   ├── session/       SSH session and remote command execution
+│   ├── terminal/      terminal state, output helpers and account selector
+│   ├── transfer/      SFTP upload, download and sync
+│   └── utils/         JSON, HTTP, crypto and string helpers
+└── tests/
+    ├── test_runner.c
+    └── test_selector_pty.py
+```
+
+## Security
+
+- Sign-in uses PKCE. Token files and configuration files are written with
+  mode `0600` inside directories created with mode `0700`.
+- The SSH private key is written with mode `0600`; the public key is written
+  with mode `0644` subject to the process umask.
+- Normal CLI output does not contain access tokens. `gshell auth status`
+  prints the credential file path, not its contents.
+- Keep local configuration files out of version control. The `.gitignore`
+  excludes generated binaries, object files and local GShell state.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Author
+
+Mohamed Abdifatah (Mahdiware)

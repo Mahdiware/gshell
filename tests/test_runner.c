@@ -1,0 +1,896 @@
+/* Unit and CLI-behaviour tests for the native gshell implementation. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "gshell.h"
+#include "../src/utils/util.h"
+#include "../src/utils/json.h"
+#include "../src/utils/crypto.h"
+#include "../src/utils/http.h"
+#include "../src/terminal/ui.h"
+#include "../src/auth/storage.h"
+#include "../src/auth/accounts.h"
+#include "../src/auth/oauth.h"
+#include "../src/cli/account_select.h"
+#include "../src/terminal/selector.h"
+#include "../src/cloud/cloud.h"
+#include "../src/cloud/keys.h"
+#include "../src/cli/config_store.h"
+#include "../src/transfer/sftp_client.h"
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond, ...) do { \
+    checks++; \
+    if (!(cond)) { \
+        failures++; \
+        fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+        fprintf(stderr, __VA_ARGS__); \
+        fputc('\n', stderr); \
+    } \
+} while (0)
+
+static void test_project_validation(void)
+{
+    const char *good[] = { "my-project", "abc123", "a1234b", "abcdefghijklmnopqrstuvwxyz0123",
+                           "a-bcde", "project1" };
+    const char *bad[] = { "", "abc", "abcde", "ABCDEF", "1abcdef", "a_bcde", "a-bcde-",
+                          "abcdefghijklmnopqrstuvwxyz01234", "a.bcde", NULL };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++)
+        CHECK(config_validate_project(good[i]) == 0, "valid project rejected: %s", good[i]);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(config_validate_project(bad[i]) != 0, "invalid project accepted: %s", bad[i] ? bad[i] : "(null)");
+    CHECK(strstr(gs_error(), "invalid project ID") != NULL, "unexpected validation error: %s", gs_error());
+}
+
+static void test_json(void)
+{
+    const char *text = "{\"name\":\"users/a@example.com/environments/default\",\"sshPort\":6000,"
+                       "\"done\":true,\"publicKeys\":[\"ssh-rsa AAA\",\"ssh-rsa BBB\"],"
+                       "\"error\":{\"code\":7,\"message\":\"boom\",\"details\":[{\"@type\":\"t\",\"code\":\"QUOTA_EXCEEDED\"}]},"
+                       "\"esc\":\"a\\nb\\u00e9\"}";
+    Json *j = json_parse_string(text);
+    CHECK(j != NULL, "json parse failed: %s", gs_error());
+    if (!j) return;
+    CHECK(strcmp(json_get_str(j, "name", ""), "users/a@example.com/environments/default") == 0, "name");
+    CHECK(json_get_int(j, "sshPort", 0) == 6000, "sshPort");
+    CHECK(json_get_bool(j, "done", 0) == 1, "done");
+    CHECK(json_size(json_get(j, "publicKeys")) == 2, "array size");
+    Json *first = json_at(json_get(j, "publicKeys"), 0);
+    CHECK(first && strcmp(first->str, "ssh-rsa AAA") == 0, "array element");
+    Json *err = json_get(j, "error");
+    CHECK(json_get_int(err, "code", 0) == 7, "nested code");
+    CHECK(strcmp(json_get_str(json_at(json_get(err, "details"), 0), "code", ""), "QUOTA_EXCEEDED") == 0, "detail code");
+    CHECK(strcmp(json_get_str(j, "esc", ""), "a\nb\303\251") == 0, "string escapes");
+    CHECK(json_get(j, "missing") == NULL, "missing key");
+    CHECK(json_get_str(j, "missing", "default") && strcmp(json_get_str(j, "missing", "default"), "default") == 0, "default");
+    json_free(j);
+
+    CHECK(json_parse_string("{invalid") == NULL, "invalid JSON accepted");
+    CHECK(json_parse_string("{\"a\":1} trailing") == NULL, "trailing data accepted");
+
+    char *q = json_quote("a\"b\\c\nd\te");
+    CHECK(strcmp(q, "\"a\\\"b\\\\c\\nd\\te\"") == 0, "json_quote: %s", q);
+    free(q);
+}
+
+static void test_crypto(void)
+{
+    unsigned char data[] = { 0, 1, 2, 3, 254, 255 };
+    char *enc = gs_b64url_encode(data, sizeof(data));
+    CHECK(strcmp(enc, "AAECA_7_") == 0, "b64url: %s", enc);
+    unsigned char *dec = NULL;
+    size_t n = 0;
+    CHECK(gs_b64url_decode(enc, &dec, &n) == 0, "b64url decode");
+    CHECK(n == sizeof(data) && memcmp(dec, data, n) == 0, "b64url roundtrip");
+    free(dec); free(enc);
+
+    char *std = gs_b64_encode((const unsigned char *)"foobar", 6);
+    CHECK(strcmp(std, "Zm9vYmFy") == 0, "b64 standard: %s", std);
+    free(std);
+
+    char path[] = "/tmp/gshell-c-md5-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "mkstemp");
+    const char *content = "abc";
+    ssize_t written = write(fd, content, 3);
+    CHECK(written == 3, "write md5 fixture");
+    close(fd);
+    char *md5 = gs_md5_file(path);
+    CHECK(md5 && strcmp(md5, "900150983cd24fb0d6963f7d28e17f72") == 0, "md5: %s", md5 ? md5 : "(null)");
+    free(md5);
+    unlink(path);
+
+    void *ctx = gs_md5_new();
+    gs_md5_update(ctx, "abc", 3);
+    char *streamed = gs_md5_finish(ctx);
+    CHECK(strcmp(streamed, "900150983cd24fb0d6963f7d28e17f72") == 0, "stream md5");
+    free(streamed);
+
+    /* Long inputs used to overflow the signed accumulator in base64 decode. */
+    unsigned char big[256];
+    for (size_t i = 0; i < sizeof(big); i++) big[i] = (unsigned char)(i * 7);
+    char *big_enc = gs_b64url_encode(big, sizeof(big));
+    unsigned char *big_dec = NULL;
+    size_t big_len = 0;
+    CHECK(gs_b64url_decode(big_enc, &big_dec, &big_len) == 0, "long b64url decode");
+    CHECK(big_len == sizeof(big) && memcmp(big_dec, big, big_len) == 0, "long b64url roundtrip");
+    free(big_dec); free(big_enc);
+}
+
+static void test_shell_quoting(void)
+{
+    char *q = gs_shell_quote("simple");
+    CHECK(q && strcmp(q, "'simple'") == 0, "shell quote simple: %s", q ? q : "(null)");
+    free(q);
+    q = gs_shell_quote("a'b");
+    CHECK(q && strcmp(q, "'a'\\''b'") == 0,
+          "shell quote embedded quote: %s", q ? q : "(null)");
+    free(q);
+    q = gs_shell_quote("");
+    CHECK(q && strcmp(q, "''") == 0, "shell quote empty: %s", q ? q : "(null)");
+    free(q);
+}
+
+static void test_paths(void)
+{
+    char *d = gs_dirname("/a/b/c.txt");
+    CHECK(strcmp(d, "/a/b") == 0, "dirname: %s", d);
+    free(d);
+    d = gs_dirname("file.txt");
+    CHECK(strcmp(d, ".") == 0, "dirname relative");
+    free(d);
+    char *b = gs_basename("/a/b/c.txt");
+    CHECK(strcmp(b, "c.txt") == 0, "basename: %s", b);
+    free(b);
+    b = gs_basename("/a/b/");
+    CHECK(strcmp(b, "b") == 0, "basename trailing slash");
+    free(b);
+    char *rel = gs_path_relative("/a/b", "/a/b/c/d.txt");
+    CHECK(strcmp(rel, "c/d.txt") == 0, "relative: %s", rel);
+    free(rel);
+    rel = gs_path_relative("/a/b/c", "/a/b");
+    CHECK(strcmp(rel, "..") == 0, "relative parent: %s", rel);
+    free(rel);
+
+    char *rp = sftp_resolve_remote_path("remote:~");
+    CHECK(strcmp(rp, ".") == 0, "resolve ~");
+    free(rp);
+    rp = sftp_resolve_remote_path("remote:~/");
+    CHECK(strcmp(rp, ".") == 0, "resolve ~/");
+    free(rp);
+    rp = sftp_resolve_remote_path("remote:~/project");
+    CHECK(strcmp(rp, "project") == 0, "resolve ~/project");
+    free(rp);
+    rp = sftp_resolve_remote_path("remote:/tmp/x");
+    CHECK(strcmp(rp, "/tmp/x") == 0, "resolve absolute");
+    free(rp);
+    char *disp = sftp_remote_display(".");
+    CHECK(strcmp(disp, "remote:~") == 0, "display .");
+    free(disp);
+    disp = sftp_remote_display("project/a.txt");
+    CHECK(strcmp(disp, "remote:~/project/a.txt") == 0, "display relative");
+    free(disp);
+    disp = sftp_remote_display("/tmp/x");
+    CHECK(strcmp(disp, "remote:/tmp/x") == 0, "display absolute");
+    free(disp);
+
+    char *enc = gs_url_encode("openid a@b.com/x?y=z");
+    CHECK(strcmp(enc, "openid+a%40b.com%2Fx%3Fy%3Dz") == 0, "url encode: %s", enc);
+    free(enc);
+    enc = gs_url_query_encode("a b");
+    CHECK(strcmp(enc, "a%20b") == 0, "query encode: %s", enc);
+    free(enc);
+
+    int has = 0;
+    time_t t = gs_parse_rfc3339("2026-12-03T10:00:00.123456789Z", &has);
+    CHECK(has == 1 && t == 1796292000, "rfc3339: %lld", (long long)t);
+    char *fmt = gs_format_rfc3339(t, 123456789);
+    CHECK(strcmp(fmt, "2026-12-03T10:00:00.123456789Z") == 0, "rfc3339 format: %s", fmt);
+    free(fmt);
+
+    /* Token expiry uses RFC3339Nano in the local zone. */
+    setenv("TZ", "UTC", 1);
+    tzset();
+    fmt = gs_format_token_time(t, 123456789);
+    CHECK(strcmp(fmt, "2026-12-03T10:00:00.123456789Z") == 0, "token time format: %s", fmt);
+    free(fmt);
+    fmt = gs_format_token_time(t, 120000000);
+    CHECK(strcmp(fmt, "2026-12-03T10:00:00.12Z") == 0, "token time trims zeroes: %s", fmt);
+    free(fmt);
+    unsetenv("TZ");
+    tzset();
+}
+
+static void test_config_and_credentials(void)
+{
+    char dir[] = "/tmp/gshell-c-config-XXXXXX";
+    char *tmp = mkdtemp(dir);
+    CHECK(tmp != NULL, "mkdtemp config");
+    setenv("XDG_CONFIG_HOME", tmp, 1);
+    unsetenv("GSHELL_PROJECT");
+
+    char *path = auth_config_path();
+    CHECK(strstr(path, "gshell/config.json") != NULL, "config path: %s", path);
+    free(path);
+    char *project = NULL;
+    CHECK(config_load(&project) == 0 && *project == '\0', "load missing config");
+    free(project);
+    CHECK(config_save("my-project") == 0, "save config: %s", gs_error());
+    CHECK(config_load(&project) == 0 && strcmp(project, "my-project") == 0, "load config");
+    free(project);
+    struct stat st;
+    path = auth_config_path();
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600, "config permissions");
+    free(path);
+
+    Token tok;
+    token_init(&tok);
+    const char *body = "{\"access_token\":\"acc\",\"token_type\":\"Bearer\",\"refresh_token\":\"ref\","
+                       "\"expires_in\":3600,\"id_token\":\"h.e30.emailIjpudWxsfQ.x\"}";
+    CHECK(auth_token_from_json(&tok, body) == 0, "token parse");
+    CHECK(strcmp(tok.access_token, "acc") == 0, "access token");
+    CHECK(strcmp(tok.token_type, "Bearer") == 0, "token type");
+    CHECK(tok.has_expiry && tok.expiry > time(NULL) + 3500, "expiry");
+    CHECK(auth_token_valid(&tok), "valid token");
+    CHECK(auth_save_token(&tok, "someone@example.com") == 0, "save token: %s", gs_error());
+    Token loaded;
+    token_init(&loaded);
+    char *email = NULL;
+    CHECK(auth_load_credentials(&loaded, &email) == 0, "load credentials: %s", gs_error());
+    CHECK(strcmp(email, "someone@example.com") == 0, "stored email");
+    CHECK(strcmp(loaded.refresh_token, "ref") == 0, "stored refresh token");
+    CHECK(auth_token_valid(&loaded), "loaded token valid");
+    free(email);
+    token_free(&loaded);
+    token_free(&tok);
+    CHECK(auth_delete_token() == 0, "delete token");
+    token_init(&tok);
+    int rc = auth_load_token(&tok);
+    CHECK(rc == GS_ERR_NO_CREDENTIALS, "missing credentials sentinel");
+    token_free(&tok);
+
+    /* oauth2 considers a token valid until Expiry-10s (inclusive). */
+    token_init(&tok);
+    tok.access_token = gs_strdup("boundary");
+    tok.has_expiry = 1;
+    tok.expiry = time(NULL) + 10;
+    CHECK(auth_token_valid(&tok), "expiry boundary valid");
+    tok.expiry -= 1;
+    CHECK(!auth_token_valid(&tok), "expiry boundary expired");
+    token_free(&tok);
+
+    /* id_token email extraction (payload {"email":"x@y.com"}). */
+    char *jwt = "hdr.eyJlbWFpbCI6InhAeS5jb20ifQ.sig";
+    char *extracted = oauth_email_from_id_token(jwt);
+    CHECK(extracted && strcmp(extracted, "x@y.com") == 0, "JWT email: %s", extracted ? extracted : "(null)");
+    free(extracted);
+    CHECK(oauth_email_from_id_token("not-a-jwt") == NULL, "invalid JWT");
+
+    /* auth URL contents. */
+    OAuthConfig conf;
+    oauth_config_init(&conf);
+    char *challenge = oauth_pkce_challenge("verifier");
+    CHECK(strlen(challenge) == 43, "PKCE challenge length");
+    char *query = oauth_auth_query(&conf, "gshell-cli", challenge);
+    CHECK(strstr(query, "access_type=offline") == query, "query sorted: %s", query);
+    CHECK(strstr(query, "client_id=32555940559.apps.googleusercontent.com") != NULL, "client id");
+    CHECK(strstr(query, "code_challenge_method=S256") != NULL, "challenge method");
+    CHECK(strstr(query, "prompt=consent") != NULL, "prompt");
+    CHECK(strstr(query, "redirect_uri=https%3A%2F%2Fsdk.cloud.google.com%2Fauthcode.html") != NULL, "redirect");
+    CHECK(strstr(query, "scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+"
+                  "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform") != NULL, "scopes");
+    CHECK(strstr(query, "state=gshell-cli") != NULL, "state");
+    free(query); free(challenge);
+    oauth_config_free(&conf);
+
+    /* Custom client env vars. */
+    setenv("GSHELL_CLIENT_ID", "custom-id", 1);
+    setenv("GSHELL_CLIENT_SECRET", "custom-secret", 1);
+    oauth_config_init(&conf);
+    CHECK(strcmp(conf.client_id, "custom-id") == 0, "client id override");
+    CHECK(strcmp(conf.client_secret, "custom-secret") == 0, "client secret override");
+    oauth_config_free(&conf);
+    unsetenv("GSHELL_CLIENT_ID");
+    unsetenv("GSHELL_CLIENT_SECRET");
+
+    /* A relative XDG_CONFIG_HOME is ignored in favour of $HOME/.config. */
+    setenv("XDG_CONFIG_HOME", "relative-xdg", 1);
+    setenv("HOME", tmp, 1);
+    path = auth_config_path();
+    CHECK(strstr(path, "relative-xdg") == NULL && strstr(path, "/.config/gshell/") != NULL,
+          "relative XDG ignored: %s", path);
+    free(path);
+    setenv("XDG_CONFIG_HOME", tmp, 1);
+
+    /* Cleanup temp config dir. */
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    int cleanup_rc = system(cmd);
+    CHECK(cleanup_rc == 0, "cleanup config dir");
+}
+
+static void test_keys(void)
+{
+    char dir[] = "/tmp/gshell-c-keys-XXXXXX";
+    char *tmp = mkdtemp(dir);
+    CHECK(tmp != NULL, "mkdtemp keys");
+    setenv("XDG_CONFIG_HOME", tmp, 1);
+
+    KeyManager km;
+    CHECK(keymanager_init(&km) == 0, "keymanager init");
+    char *priv = NULL, *pub = NULL;
+    CHECK(keymanager_get_or_create(&km, &priv, &pub) == 0, "keygen: %s", gs_error());
+    CHECK(priv && strstr(priv, "/gshell/id_rsa") != NULL, "private key path");
+    CHECK(pub && gs_startswith(pub, "ssh-rsa "), "public key format: %s", pub ? pub : "(null)");
+    struct stat st;
+    CHECK(stat(priv, &st) == 0 && (st.st_mode & 0777) == 0600, "private key permissions");
+    char pubpath[512];
+    snprintf(pubpath, sizeof(pubpath), "%s.pub", priv);
+    mode_t mask = umask(0);
+    umask(mask);
+    CHECK(stat(pubpath, &st) == 0 && (st.st_mode & 0777) == (mode_t)(0644 & ~mask),
+          "public key permissions: %o (umask %o)", st.st_mode & 0777, mask);
+
+    /* A second call must reuse the existing key. */
+    char *priv2 = NULL, *pub2 = NULL;
+    CHECK(keymanager_get_or_create(&km, &priv2, &pub2) == 0, "reuse keys");
+    CHECK(strcmp(priv2, priv) == 0 && strcmp(pub2, pub) == 0, "key reuse");
+    free(priv2); free(pub2);
+
+    /* Verify the public key can also be derived from an OpenSSH-format
+     * private key. */
+    if (system("command -v ssh-keygen >/dev/null 2>&1") == 0) {
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd), "rm -f '%s' '%s' && ssh-keygen -q -t rsa -b 2048 -N '' -C '' -f '%s'",
+                 priv, pubpath, priv);
+        CHECK(system(cmd) == 0, "ssh-keygen");
+        snprintf(cmd, sizeof(cmd), "ssh-keygen -y -f '%s' 2>/dev/null > /tmp/gshell-c-derived-pub", priv);
+        CHECK(system(cmd) == 0, "ssh-keygen -y");
+        char *priv3 = NULL, *pub3 = NULL;
+        CHECK(keymanager_get_or_create(&km, &priv3, &pub3) == 0, "openssh key derivation: %s", gs_error());
+        FILE *f = fopen("/tmp/gshell-c-derived-pub", "r");
+        char expected[4096] = "";
+        if (f) { size_t n = fread(expected, 1, sizeof(expected) - 1, f); expected[n] = 0; fclose(f); }
+        char *trimmed = gs_trim(expected);
+        CHECK(pub3 && strcmp(pub3, trimmed) == 0, "derived pub matches ssh-keygen: %s", pub3 ? pub3 : "(null)");
+        free(trimmed);
+        free(priv3); free(pub3);
+        unlink("/tmp/gshell-c-derived-pub");
+    }
+
+    free(priv); free(pub);
+    keymanager_free(&km);
+    snprintf(dir, sizeof(dir), "rm -rf '%s'", tmp);
+    int key_cleanup_rc = system(dir);
+    (void)key_cleanup_rc;
+}
+
+static void test_result_and_ui(void)
+{
+    Result r;
+    result_init(&r);
+    result_copied(&r, "a.txt", "remote:~/a.txt", 100);
+    result_skip(&r, "b.txt", "remote:~/b.txt");
+    CHECK(r.files == 1 && r.bytes == 100 && r.skipped == 1 && r.n == 2, "result counters");
+    Result other;
+    result_init(&other);
+    result_copied(&other, "c.txt", "remote:~/c.txt", 50);
+    result_merge(&r, &other);
+    CHECK(r.files == 2 && r.bytes == 150 && r.skipped == 1 && r.n == 3, "result merge");
+    result_free(&other);
+    result_free(&r);
+
+    char *s = ui_bytes(512);
+    CHECK(strcmp(s, "512 B") == 0, "bytes B: %s", s);
+    free(s);
+    s = ui_bytes(12700);
+    CHECK(strcmp(s, "12.4 KB") == 0, "bytes KB: %s", s);
+    free(s);
+    s = ui_short_duration(0.4);
+    CHECK(strcmp(s, "<1s") == 0, "duration short");
+    free(s);
+    s = ui_short_duration(1.25);
+    CHECK(strcmp(s, "1.2s") == 0, "duration seconds: %s", s);
+    free(s);
+    s = ui_short_duration(62.0);
+    CHECK(strcmp(s, "1m02s") == 0, "duration minutes: %s", s);
+    free(s);
+    s = ui_human_duration(90);
+    CHECK(strcmp(s, "1 minute") == 0, "human minutes: %s", s);
+    free(s);
+    s = ui_human_duration(0);
+    CHECK(strcmp(s, "expired") == 0, "human expired");
+    free(s);
+}
+
+/* Exercise the libcurl transport against a tiny loopback HTTP server. */
+static void test_http_transport(void)
+{
+    int pipe_fd[2];
+    if (pipe(pipe_fd) != 0) { CHECK(0, "pipe"); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipe_fd[0]);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 1) != 0) _exit(1);
+        socklen_t len = sizeof(addr);
+        getsockname(s, (struct sockaddr *)&addr, &len);
+        uint16_t port = ntohs(addr.sin_port);
+        ssize_t wrote = write(pipe_fd[1], &port, sizeof(port));
+        close(pipe_fd[1]);
+        if (wrote != (ssize_t)sizeof(port)) _exit(1);
+        int c = accept(s, NULL, NULL);
+        char req[4096];
+        ssize_t req_n = read(c, req, sizeof(req) - 1);
+        if (req_n < 0) _exit(1);
+        req[req_n] = '\0';
+        FILE *cap = fopen("/tmp/gshell-c-http-request", "wb");
+        if (cap) { fwrite(req, 1, (size_t)req_n, cap); fclose(cap); }
+        const char *body = "{\"state\":\"RUNNING\",\"sshPort\":6000}";
+        char resp[1024];
+        int n = snprintf(resp, sizeof(resp),
+                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                         "Connection: close\r\n\r\n%s", strlen(body), body);
+        if (write(c, resp, (size_t)n) != n) _exit(1);
+        close(c);
+        close(s);
+        _exit(0);
+    }
+    close(pipe_fd[1]);
+    uint16_t port = 0;
+    ssize_t got = read(pipe_fd[0], &port, sizeof(port));
+    close(pipe_fd[0]);
+    CHECK(got == (ssize_t)sizeof(port), "mock server port");
+    if (got != (ssize_t)sizeof(port)) { waitpid(pid, NULL, 0); return; }
+    char url[160];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/v1/users/me/environments/default", (unsigned)port);
+    HttpResult res;
+    int rc = gs_http_request(url, "GET", NULL, NULL, 5, &res);
+    CHECK(rc == 0, "http request: %s", gs_error());
+    if (rc == 0) {
+        CHECK(res.status == 200, "http status %d", res.status);
+        Json *j = json_parse_string(res.body);
+        CHECK(j && json_get_int(j, "sshPort", 0) == 6000, "http body parse");
+        json_free(j);
+    }
+    http_result_free(&res);
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    /* Request construction must use the expected headers. */
+    FILE *cap = fopen("/tmp/gshell-c-http-request", "rb");
+    CHECK(cap != NULL, "http request captured");
+    if (cap) {
+        char req[8192] = "";
+        size_t n = fread(req, 1, sizeof(req) - 1, cap);
+        req[n] = '\0';
+        fclose(cap);
+        CHECK(strstr(req, "GET /v1/users/me/environments/default HTTP/1.1") == req ||
+              strstr(req, "GET /v1/users/me/environments/default HTTP/1.1") != NULL,
+              "http method/path: %.100s", req);
+        CHECK(strstr(req, "User-Agent: Go-http-client/1.1") != NULL, "http user agent");
+        CHECK(strstr(req, "Accept-Encoding: gzip") != NULL, "http accept encoding");
+        /* Suppress libcurl's default wildcard Accept header. */
+        int has_accept = 0;
+        for (char *line = req; line && *line;) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = '\0';
+            if (strncmp(line, "Accept:", 7) == 0) has_accept = 1;
+            if (!nl) break;
+            line = nl + 1;
+        }
+        CHECK(!has_accept, "no default Accept header: %.200s", req);
+        unlink("/tmp/gshell-c-http-request");
+    }
+}
+
+/* Run a command and capture stdout+stderr, optionally feeding stdin. */
+static int capture_output_input(char *const argv[], const char *input, char **out)
+{
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]); close(fds[1]);
+        if (input) {
+            int in[2];
+            if (pipe(in) == 0) {
+                if (write(in[1], input, strlen(input)) < 0) { /* ignore */ }
+                close(in[1]);
+                dup2(in[0], STDIN_FILENO);
+                close(in[0]);
+            }
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(fds[1]);
+    Str s;
+    str_init(&s);
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) str_appendn(&s, buf, (size_t)n);
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    *out = str_take(&s);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int capture_output(char *const argv[], char **out)
+{
+    return capture_output_input(argv, NULL, out);
+}
+
+static void test_accounts(void)
+{
+    char dir[] = "/tmp/gshell-c-accounts-XXXXXX";
+    char *tmp = mkdtemp(dir);
+    CHECK(tmp != NULL, "mkdtemp accounts");
+    if (!tmp) return;
+    setenv("XDG_CONFIG_HOME", tmp, 1);
+    accounts_reload();
+
+    Accounts *a = accounts_current();
+    CHECK(a->n == 0 && a->load_err == GS_ERR_NO_CREDENTIALS, "empty registry");
+    char *idx = accounts_index_path();
+    CHECK(strstr(idx, "gshell/accounts/accounts.json") != NULL, "accounts index path: %s", idx);
+    free(idx);
+
+    Token dev, m1, m2;
+    token_init(&dev); token_init(&m1); token_init(&m2);
+    dev.access_token = gs_strdup("dev-token");
+    m1.access_token = gs_strdup("m1-token");
+    m2.access_token = gs_strdup("m2-token");
+    CHECK(accounts_add(a, &dev, "developer@gmail.com") == 0, "add developer: %s", gs_error());
+    CHECK(accounts_add(a, &m1, "mahdiware@gmail.com") == 0, "add gmail: %s", gs_error());
+    CHECK(accounts_add(a, &m2, "mahdiware@googlemail.com") == 0, "add googlemail: %s", gs_error());
+    CHECK(a->n == 3, "three accounts");
+    CHECK(strcmp(a->items[0], "developer@gmail.com") == 0, "default is first");
+    CHECK(strcmp(a->default_email, "developer@gmail.com") == 0, "default email");
+
+    CHECK(accounts_find_exact(a, "DEVELOPER@GMAIL.COM") == 0, "case-insensitive exact match");
+    CHECK(accounts_find_exact(a, "developer") == GS_ACCOUNTS_NPOS, "prefix is not exact");
+    size_t matches[8];
+    CHECK(accounts_match_prefix(a, "mahdiware", matches, 8) == 2, "ambiguous prefix count");
+    CHECK(accounts_match_prefix(a, "developer@", matches, 8) == 1, "unique prefix count");
+    CHECK(accounts_add(a, &dev, "developer@gmail.com") != 0, "duplicate rejected");
+    CHECK(a->n == 3, "duplicate did not add an entry");
+
+    char *tok_path = accounts_token_path("mahdiware@gmail.com");
+    struct stat st;
+    CHECK(stat(tok_path, &st) == 0 && (st.st_mode & 0777) == 0600, "token file mode: %s", tok_path);
+    free(tok_path);
+
+    /* Selection is per process; loading/saving uses only the active account. */
+    CHECK(accounts_set_active(a, "mahdiware@gmail.com") == 0, "set active");
+    Token update, loaded;
+    token_init(&update); token_init(&loaded);
+    update.access_token = gs_strdup("updated-m1");
+    CHECK(auth_save_token(&update, "mahdiware@gmail.com") == 0, "save active token: %s", gs_error());
+    char *email = NULL;
+    CHECK(auth_load_credentials(&loaded, &email) == 0, "load active token: %s", gs_error());
+    CHECK(email && strcmp(email, "mahdiware@gmail.com") == 0, "active email");
+    CHECK(strcmp(loaded.access_token, "updated-m1") == 0, "active token");
+    free(email);
+    token_free(&loaded); token_free(&update);
+
+    /* Default changes persist and always reorder to the front. */
+    CHECK(accounts_set_default(a, "mahdiware@googlemail") == 0, "set default by prefix: %s", gs_error());
+    CHECK(strcmp(a->items[0], "mahdiware@googlemail.com") == 0, "new default first");
+    accounts_reload();
+    a = accounts_current();
+    CHECK(a->n == 3 && strcmp(a->default_email, "mahdiware@googlemail.com") == 0, "default persisted");
+
+    /* Removing one account leaves the other token files alone. */
+    char *kept = accounts_token_path("mahdiware@gmail.com");
+    CHECK(accounts_remove(a, "developer@gmail") == 0, "remove by prefix: %s", gs_error());
+    CHECK(a->n == 2, "two accounts after removal");
+    CHECK(access(kept, F_OK) == 0, "other account's token preserved");
+    free(kept);
+    CHECK(strcmp(a->default_email, "mahdiware@googlemail.com") == 0, "default preserved on removal");
+    accounts_reload();
+    a = accounts_current();
+    CHECK(a->n == 2, "removal persisted");
+
+    /* Removing the default picks another account. */
+    CHECK(accounts_remove(a, "mahdiware@googlemail.com") == 0, "remove default");
+    CHECK(a->n == 1 && strcmp(a->default_email, "mahdiware@gmail.com") == 0, "new default after removal");
+
+    /* CLI-level behaviour with the same config directory. */
+    char *out = NULL;
+    char *argv_list[] = { (char *)"./gshell", "accounts", "list", NULL };
+    int rc = capture_output(argv_list, &out);
+    CHECK(rc == 0 && strstr(out, "Google Cloud Shell Accounts") == out &&
+          strstr(out, "mahdiware@gmail.com  Default") != NULL &&
+          strstr(out, "Total: 1 account\n") != NULL, "accounts list CLI: %s", out);
+    free(out);
+
+    char *argv_dup[] = { (char *)"./gshell", "accounts", "add", "mahdiware@gmail.com", NULL };
+    rc = capture_output(argv_dup, &out);
+    CHECK(rc == 1 && strstr(out, "already registered") != NULL, "duplicate CLI: %s", out);
+    free(out);
+
+    char *argv_bad[] = { (char *)"./gshell", "nobody", NULL };
+    rc = capture_output(argv_bad, &out);
+    CHECK(rc == 1 && strstr(out, "No Google account found matching \"nobody\"") != NULL &&
+          strstr(out, "gshell accounts list") != NULL, "unknown prefix CLI: %s", out);
+    free(out);
+
+    char *argv_flag[] = { (char *)"./gshell", "-a", "nobody", "status", NULL };
+    rc = capture_output(argv_flag, &out);
+    CHECK(rc == 1 && strstr(out, "No Google account found matching \"nobody\"") != NULL,
+          "short account flag CLI: %s", out);
+    free(out);
+
+    char *argv_remove[] = { (char *)"./gshell", "accounts", "remove", "mahdiware", NULL };
+    rc = capture_output_input(argv_remove, "y\n", &out);
+    CHECK(rc == 0 && strstr(out, "Removed account mahdiware@gmail.com") != NULL,
+          "remove CLI: %s", out);
+    free(out);
+
+    accounts_reload();
+    a = accounts_current();
+    CHECK(a->n == 0, "all accounts removed");
+
+    token_free(&dev); token_free(&m1); token_free(&m2);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    CHECK(system(cmd) == 0, "cleanup accounts dir");
+    /* Leave subsequent CLI tests with an empty config directory. */
+    char empty[] = "/tmp/gshell-c-empty-XXXXXX";
+    char *empty_dir = mkdtemp(empty);
+    CHECK(empty_dir != NULL, "mkdtemp empty config");
+    if (empty_dir) setenv("XDG_CONFIG_HOME", empty_dir, 1);
+    accounts_reload();
+}
+
+/* The shared resolver is used by every command: verify its lookup rules and
+ * canonical identities without needing a TTY (the picker itself is covered
+ * by tests/test_selector_pty.py). */
+static void test_account_resolution(void)
+{
+    char dir[] = "/tmp/gshell-c-resolve-XXXXXX";
+    char *tmp = mkdtemp(dir);
+    CHECK(tmp != NULL, "mkdtemp resolver config");
+    if (!tmp) return;
+    setenv("XDG_CONFIG_HOME", tmp, 1);
+    char *accounts_dir = gs_join_path(tmp, "gshell/accounts");
+    CHECK(gs_ensure_dir(accounts_dir, 0700) == 0, "resolver accounts dir");
+    char *index = gs_join_path(accounts_dir, "accounts.json");
+    /* Include a case-variant with surrounding whitespace: it is the same
+     * canonical identity and must never become a second selectable result. */
+    const char *json = "{\"default\":\"developer@gmail.com\",\"accounts\":["
+                       "\"developer@gmail.com\",\"mahdiware@gmail.com\","
+                       "\"mahdiware@googlemail.com\",\" Developer@Gmail.com \"]}";
+    CHECK(gs_write_file_private(index, json, 0600) == 0, "write resolver index");
+    free(index); free(accounts_dir);
+    accounts_reload();
+
+    Accounts *a = accounts_current();
+    CHECK(a->n == 3, "duplicate identity collapsed on load: n=%zu", a->n);
+    CHECK(account_get_default() && strcmp(account_get_default(), "developer@gmail.com") == 0,
+          "default account");
+    char *email = NULL;
+    CHECK(account_find_by_email("MAHDIWARE@GMAIL.COM", &email) == 1 &&
+          email && strcmp(email, "mahdiware@gmail.com") == 0, "exact canonical lookup");
+    free(email); email = NULL;
+    CHECK(account_find_by_email("nobody@example.com", &email) == 0 && email == NULL,
+          "missing exact lookup");
+    char **matches = NULL;
+    size_t n = account_find_by_prefix("mahdiware", &matches);
+    CHECK(n == 2 && matches && strcmp(matches[0], "mahdiware@gmail.com") == 0 &&
+          strcmp(matches[1], "mahdiware@googlemail.com") == 0, "prefix matches: %zu", n);
+    account_free_emails(matches, n);
+    n = account_find_by_prefix("developer", &matches);
+    CHECK(n == 1 && matches && strcmp(matches[0], "developer@gmail.com") == 0,
+          "unique prefix match");
+    account_free_emails(matches, n);
+
+    CHECK(account_resolve("developer", &email) == 0 &&
+          strcmp(email, "developer@gmail.com") == 0, "resolve unique prefix: %s",
+          email ? email : "(null)");
+    free(email); email = NULL;
+    CHECK(account_resolve("mahdiware@googlemail.com", &email) == 0 &&
+          strcmp(email, "mahdiware@googlemail.com") == 0, "resolve exact email");
+    free(email); email = NULL;
+    CHECK(account_resolve("nobody", &email) == -1 &&
+          strstr(gs_error(), "No Google account found matching") != NULL,
+          "resolve missing account: %s", gs_error());
+
+    /* The automatic path is exercised with exactly one account. */
+    const char *one = "{\"default\":\"solo@gmail.com\",\"accounts\":[\"solo@gmail.com\"]}";
+    accounts_dir = gs_join_path(tmp, "gshell/accounts");
+    index = gs_join_path(accounts_dir, "accounts.json");
+    CHECK(gs_write_file_private(index, one, 0600) == 0, "write single-account index");
+    free(index); free(accounts_dir);
+    accounts_reload();
+    CHECK(account_resolve_any(NULL, &email) == 0 && email &&
+          strcmp(email, "solo@gmail.com") == 0, "auto-select single account");
+    free(email); email = NULL;
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    CHECK(system(cmd) == 0, "cleanup resolver config");
+    /* Do not leave an empty registry behind for later CLI tests. */
+    char empty[] = "/tmp/gshell-c-empty2-XXXXXX";
+    char *empty_dir = mkdtemp(empty);
+    if (empty_dir) setenv("XDG_CONFIG_HOME", empty_dir, 1);
+    accounts_reload();
+}
+
+static void test_cli_output(void)
+{
+    const char *bin = "./gshell";
+    char *out = NULL;
+    int rc;
+
+    char *argv1[] = { (char *)bin, "--version", NULL };
+    rc = capture_output(argv1, &out);
+    CHECK(rc == 0 && strcmp(out, "gshell version 2.0.0\n") == 0, "version output: %s", out);
+    free(out);
+
+    char *argv2[] = { (char *)bin, "bogus", NULL };
+    rc = capture_output(argv2, &out);
+    CHECK(rc == 1 && strcmp(out, "Error: unknown command \"bogus\" for \"gshell\"\n") == 0, "unknown command: %s", out);
+    free(out);
+
+    char *argv3[] = { (char *)bin, "config", "set", NULL };
+    rc = capture_output(argv3, &out);
+    CHECK(rc == 1 && strcmp(out, "Error: accepts 2 arg(s), received 0\n") == 0, "arg error: %s", out);
+    free(out);
+
+    char *argv4[] = { (char *)bin, "cp", "a", NULL };
+    rc = capture_output(argv4, &out);
+    CHECK(rc == 1 && strcmp(out, "Error: requires at least 2 arg(s), only received 1\n") == 0, "cp args: %s", out);
+    free(out);
+
+    char *argv5[] = { (char *)bin, "--project", NULL };
+    rc = capture_output(argv5, &out);
+    CHECK(rc == 1 && strcmp(out, "Error: flag needs an argument: --project\n") == 0, "flag value: %s", out);
+    free(out);
+
+    char *argv6[] = { (char *)bin, "run", NULL };
+    rc = capture_output(argv6, &out);
+    CHECK(rc == 1 && strcmp(out, "Error: requires at least 1 arg(s), only received 0\n") == 0, "run args: %s", out);
+    free(out);
+
+    /* Completion scripts have fixed, expected sizes. */
+    extern const char *gshell_completion_script(const char *);
+    CHECK(gshell_completion_script("bash") && strlen(gshell_completion_script("bash")) == 16153, "bash completion size");
+    CHECK(gshell_completion_script("zsh") && strlen(gshell_completion_script("zsh")) == 7748, "zsh completion size");
+    CHECK(gshell_completion_script("fish") && strlen(gshell_completion_script("fish")) == 9693, "fish completion size");
+    CHECK(gshell_completion_script("powershell") && strlen(gshell_completion_script("powershell")) == 10820, "powershell completion size");
+    CHECK(gshell_completion_script("BASH") == NULL, "unknown shell");
+    extern char *gshell_completion_script_nodesc(const char *shell);
+    char *variant = gshell_completion_script_nodesc("bash");
+    CHECK(variant && strstr(variant, "__completeNoDesc") != NULL &&
+          strlen(variant) == strlen(gshell_completion_script("bash")) + 6,
+          "no-descriptions completion variant");
+    free(variant);
+
+    char *argv7[] = { (char *)bin, "__complete", "au", NULL };
+    rc = capture_output(argv7, &out);
+    CHECK(rc == 0 && strstr(out, "auth\tManage Google authentication credentials\n") != NULL &&
+          strstr(out, ":4\n") != NULL, "__complete: %s", out);
+    free(out);
+
+    /* Command suggestions and hidden completion protocol. */
+    char *argv8[] = { (char *)bin, "stats", NULL };
+    rc = capture_output(argv8, &out);
+    CHECK(rc == 1 && strstr(out, "Did you mean this?\n\tstatus\n") != NULL,
+          "command suggestions: %s", out);
+    free(out);
+
+    char *argv9[] = { (char *)bin, "__complete", "--", NULL };
+    rc = capture_output(argv9, &out);
+    CHECK(rc == 0 && strstr(out, "--version\tversion for gshell\n") != NULL &&
+          strstr(out, ":4\n") != NULL, "__complete flags: %s", out);
+    free(out);
+
+    char *argv10[] = { (char *)bin, "__completeNoDesc", "", NULL };
+    rc = capture_output(argv10, &out);
+    CHECK(rc == 0 && strstr(out, "auth\n") != NULL && strstr(out, "auth\t") == NULL,
+          "__complete no descriptions: %s", out);
+    free(out);
+
+    char *argv11[] = { (char *)bin, "help", "help", NULL };
+    rc = capture_output(argv11, &out);
+    CHECK(rc == 0 && strstr(out, "Help provides help for any command") != NULL,
+          "help help: %s", out);
+    free(out);
+
+    /* Command lookup skips flag-looking tokens before parsing flags. */
+    char *argv12[] = { (char *)bin, "-r", "cp", "a", "b", NULL };
+    rc = capture_output(argv12, &out);
+    CHECK(rc == 1 && strstr(out, "Error: unknown command \"a\" for \"gshell\"") != NULL &&
+          strstr(out, "Did you mean this?") != NULL, "flag before command: %s", out);
+    free(out);
+
+    /* --- CLI regressions --- */
+    char *argv13[] = { (char *)bin, "config", "show", "--help", NULL };
+    rc = capture_output(argv13, &out);
+    CHECK(rc == 0 && strstr(out, "Show gshell configuration") == out,
+          "config show --help: %s", out);
+    free(out);
+
+    char *argv14[] = { (char *)bin, "--help=false", "status", NULL };
+    rc = capture_output(argv14, &out);
+    CHECK(rc == 1 && strstr(out, "Not authenticated.") != NULL &&
+          strstr(out, "Run: gshell auth login") != NULL, "--help=false: %s", out);
+    free(out);
+
+    char *argv15[] = { (char *)bin, "status", "--version", NULL };
+    rc = capture_output(argv15, &out);
+    CHECK(rc == 1 && strcmp(out, "Error: unknown flag: --version\n") == 0,
+          "version after command: %s", out);
+    free(out);
+
+    char *argv16[] = { (char *)bin, "-h", "status", NULL };
+    rc = capture_output(argv16, &out);
+    CHECK(rc == 0 && strstr(out, "Terminal client for Google Cloud Shell") == out,
+          "help before command: %s", out);
+    free(out);
+
+    char *argv17[] = { (char *)bin, "--version", "--help", NULL };
+    rc = capture_output(argv17, &out);
+    CHECK(rc == 0 && strstr(out, "Terminal client for Google Cloud Shell") == out,
+          "help wins over version: %s", out);
+    free(out);
+
+    char *argv18[] = { (char *)bin, "--", "status", NULL };
+    rc = capture_output(argv18, &out);
+    CHECK(rc == 1 && strstr(out, "Not authenticated.") != NULL,
+          "-- terminates command lookup: %s", out);
+    free(out);
+
+    char *argv19[] = { (char *)bin, "-", NULL };
+    rc = capture_output(argv19, &out);
+    CHECK(rc == 1 && strstr(out, "Not authenticated.") != NULL,
+          "single dash is not a command: %s", out);
+    free(out);
+
+    char *argv20[] = { (char *)bin, "status", "--verbose=maybe", NULL };
+    rc = capture_output(argv20, &out);
+    CHECK(rc == 1 && strstr(out, "invalid argument \"maybe\" for \"--verbose\" flag") != NULL,
+          "invalid bool flag: %s", out);
+    free(out);
+}
+
+int main(void)
+{
+    setenv("NO_COLOR", "1", 1);
+    test_project_validation();
+    test_json();
+    test_crypto();
+    test_shell_quoting();
+    test_paths();
+    test_config_and_credentials();
+    test_accounts();
+    test_account_resolution();
+    test_keys();
+    test_http_transport();
+    test_result_and_ui();
+    test_cli_output();
+
+    printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
