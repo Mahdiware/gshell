@@ -124,6 +124,32 @@ static int perform_once(const char *url, const char *method, const char *body,
     return 0;
 }
 
+typedef struct {
+    const char *url;
+    const char *method;
+    const char *body;
+    const char *const *extra_headers;
+    int timeout_sec;
+    HttpResult *out;
+} HttpAttemptCtx;
+
+/* One attempt of the shared retry loop.  An HTTP response below 400 succeeds;
+ * everything else is classified by gs_retry_decide(). */
+static int http_attempt(void *ctx, RetryEvent *event)
+{
+    HttpAttemptCtx *a = ctx;
+    int rc = perform_once(a->url, a->method, a->body, a->extra_headers,
+                          a->timeout_sec, a->out, event);
+    if (rc != 0) return -1; /* perform_once() filled the transport event */
+
+    event->http_status = a->out->status;
+    event->retry_after_sec = (int)a->out->retry_after_sec;
+    size_t n = strlen(a->out->body ? a->out->body : "");
+    snprintf(event->lowlevel, sizeof(event->lowlevel), "%.*s",
+             (int)(n < 200 ? n : 200), a->out->body ? a->out->body : "");
+    return a->out->status < 400 ? 0 : -1;
+}
+
 int gs_http_request_with_options(const char *url, const char *method, const char *body,
                                  const char *const *extra_headers, int timeout_sec,
                                  const HttpOptions *opts, HttpResult *out)
@@ -132,61 +158,29 @@ int gs_http_request_with_options(const char *url, const char *method, const char
     memset(out, 0, sizeof(*out));
     curl_ready_once();
 
-    RetryPolicy policy = opts && opts->policy ? *opts->policy : gs_retry_default_policy();
-    const char *last_detail = "";
-    char detail_buf[1024] = "";
-    int last_status = 0;
-    int last_curl = 0;
-    int attempts_made = 0;
-    GsNetClass last_class = GS_NET_NONE;
+    RetryState local;
+    RetryState *state = opts && opts->state ? opts->state : &local;
+    if (state == &local)
+        gs_retry_state_init(&local, opts && opts->policy ? opts->policy : NULL);
 
-    for (int attempt = 1; attempt <= policy.max_attempts; attempt++) {
-        attempts_made = attempt;
-        RetryEvent event;
-        int rc = perform_once(url, method, body, extra_headers, timeout_sec, out, &event);
-        if (rc == 0 && out->status < 400) return 0;
+    HttpAttemptCtx ctx = { url, method, body, extra_headers, timeout_sec, out };
+    RetryEvent last;
+    int rc = gs_retry_run(state, http_attempt, &ctx,
+                          opts ? opts->progress : NULL,
+                          opts ? opts->progress_ctx : NULL, &last);
+    if (rc == 0) return 0;
 
-        if (rc == 0) {
-            event.http_status = out->status;
-            event.retry_after_sec = (int)out->retry_after_sec;
-            size_t n = strlen(out->body ? out->body : "");
-            snprintf(event.lowlevel, sizeof(event.lowlevel), "%.*s", (int)(n < 200 ? n : 200),
-                     out->body ? out->body : "");
-        }
-        last_status = event.http_status;
-        last_curl = event.curl_code;
-        last_class = event.net_class;
-        snprintf(detail_buf, sizeof(detail_buf), "%s", gs_retry_detail(&event));
-        last_detail = detail_buf;
-
-        GsRetryDecision decision = gs_retry_decide(&policy, &event);
-        /* 401 is not retryable here: the caller must refresh credentials and
-         * rebuild the Authorization header before trying again. */
-        if (decision != GS_RETRY_RETRY || attempt == policy.max_attempts) break;
-
-        long delay = gs_retry_delay_ms(&policy, attempt, event.retry_after_sec);
-        if (opts && opts->progress)
-            opts->progress(attempt, &event, delay, opts->progress_ctx);
-
-        /* Bounded backoff also includes the configured sleep. */
-        if (delay > 0) {
-            long remaining = delay;
-            while (remaining > 0) {
-                long slice = remaining > 1000 ? 1000 : remaining;
-                usleep((useconds_t)slice * 1000);
-                remaining -= slice;
-            }
-        }
-    }
-
-    if (last_status)
-        gs_error_set("HTTP %d after %d attempt(s): %s", last_status, attempts_made, last_detail);
-    else if (last_class == GS_NET_TLS_VERIFY)
+    char detail[1024];
+    snprintf(detail, sizeof(detail), "%s", gs_retry_detail(&last));
+    if (last.http_status)
+        gs_error_set("HTTP %d after %d attempt(s): %s", last.http_status,
+                     state->attempts, detail);
+    else if (last.net_class == GS_NET_TLS_VERIFY)
         gs_error_set("TLS certificate verification failed after %d attempt(s): %s",
-                     attempts_made, last_detail);
+                     state->attempts, detail);
     else
-        gs_error_set("%s after %d attempt(s): %s", gs_retry_reason(&(RetryEvent){
-            .net_class = last_class, .curl_code = last_curl }), attempts_made, last_detail);
+        gs_error_set("%s after %d attempt(s): %s",
+                     gs_retry_reason(&last), state->attempts, detail);
     /* Keep the final response available to callers that need its status/body. */
     return -1;
 }

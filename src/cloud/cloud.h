@@ -3,6 +3,7 @@
 
 #include "../auth/oauth.h"
 #include "../terminal/ui.h"
+#include "../utils/retry.h"
 #include "../utils/util.h"
 
 #define CLOUDSHELL_BASE "https://cloudshell.googleapis.com/v1"
@@ -41,7 +42,10 @@ typedef struct {
 
 typedef struct {
     Token token;
-    UI *ui; /* optional: progress messages for retries and startup */
+    UI *ui;          /* optional: progress messages for retries and startup */
+    RetryState *retry; /* optional: retry budget shared across stages */
+    Step *step;      /* the one progress line that owns retry status */
+    int quiet_retries; /* suppress status during internal LRO polling */
 } CloudClient;
 
 void environment_free(Environment *e);

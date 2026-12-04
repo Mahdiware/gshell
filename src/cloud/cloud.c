@@ -31,6 +31,9 @@ int cloud_client_init(CloudClient *c)
 {
     token_init(&c->token);
     c->ui = NULL;
+    c->retry = NULL;
+    c->step = NULL;
+    c->quiet_retries = 0;
     int rc = auth_get_token(&c->token);
     if (rc == GS_ERR_NO_CREDENTIALS) return rc;
     if (rc != 0) {
@@ -42,7 +45,14 @@ int cloud_client_init(CloudClient *c)
     return rc;
 }
 
-void cloud_client_free(CloudClient *c) { token_free(&c->token); c->ui = NULL; }
+void cloud_client_free(CloudClient *c)
+{
+    token_free(&c->token);
+    c->ui = NULL;
+    c->retry = NULL;
+    c->step = NULL;
+    c->quiet_retries = 0;
+}
 
 static int ensure_token(CloudClient *c)
 {
@@ -124,14 +134,27 @@ static char *operation_url(const char *op_name)
     return url;
 }
 
-static void retry_progress(int attempt, const RetryEvent *event, long delay_ms, void *ctx)
+/* Retry status is delivered to the single progress-line owner.  With no
+ * active step, non-interactive streams get plain lines while terminals stay
+ * silent until a real error is printed. */
+static void cloud_retry_progress(int attempt, const RetryEvent *event,
+                                 long delay_ms, void *ctx)
 {
-    UI *ui = ctx;
-    if (!ui) return;
+    CloudClient *c = ctx;
+    if (!c || !c->ui || c->quiet_retries) return;
     int sec = (int)((delay_ms + 500) / 1000);
     if (sec < 1) sec = 1;
-    ui_infof(ui, "Connection attempt %d failed: %s. Retrying in %d second%s...\n",
-             attempt, gs_retry_reason(event), sec, sec == 1 ? "" : "s");
+    char status[128];
+    snprintf(status, sizeof(status), "retrying in %ds (attempt %d)", sec, attempt);
+    if (c->step) {
+        ui_step_update(c->step, status);
+    } else if (!c->ui->err_tty) {
+        /* Pipes and logs get ordinary line-based messages.  On a terminal
+         * with no active progress line, retry silently: the Go client shows
+         * no per-request retry text either, and the final error is printed
+         * by the CLI if the operation really fails. */
+        ui_infof(c->ui, "%s - %s", gs_retry_reason(event), status);
+    }
 }
 
 /* Central HTTP entry point for Cloud Shell calls. It applies the retry policy
@@ -152,8 +175,9 @@ static int cloud_http(CloudClient *c, const char *url, const char *method, const
 
         HttpOptions opts;
         memset(&opts, 0, sizeof(opts));
-        opts.progress = retry_progress;
-        opts.progress_ctx = c->ui;
+        opts.state = c->retry;
+        opts.progress = cloud_retry_progress;
+        opts.progress_ctx = c;
         opts.verbose = c->ui ? c->ui->verbose : 0;
 
         int rc = gs_http_request_with_options(url, method, payload, all,
@@ -371,6 +395,10 @@ int cloud_wait_operation(CloudClient *c, const char *op_name)
     int rc = -1;
     time_t deadline = time(NULL) + CLOUDSHELL_OP_TIMEOUT_SECONDS;
     char *last_state = NULL;
+    /* LRO polling is internal to the startup step: transient poll failures are
+     * retried silently instead of producing a stream of retry messages. */
+    int saved_quiet = c->quiet_retries;
+    c->quiet_retries = 1;
     for (;;) {
         if (time(NULL) > deadline) {
             gs_error_set("timed out waiting for cloud shell operation");
@@ -392,12 +420,13 @@ int cloud_wait_operation(CloudClient *c, const char *op_name)
 
         if (op.metadata_state && *op.metadata_state &&
             (!last_state || strcmp(last_state, op.metadata_state) != 0)) {
-            if (c->ui) {
-                if (strcmp(op.metadata_state, "UNARCHIVING_DISK") == 0)
-                    ui_infof(c->ui, "Restoring your Cloud Shell disk...\n");
-                else if (strcmp(op.metadata_state, "AWAITING_COMPUTE_RESOURCES") == 0)
-                    ui_infof(c->ui, "Waiting for compute resources...\n");
-            }
+            const char *msg = NULL;
+            if (strcmp(op.metadata_state, "UNARCHIVING_DISK") == 0)
+                msg = "restoring disk";
+            else if (strcmp(op.metadata_state, "AWAITING_COMPUTE_RESOURCES") == 0)
+                msg = "waiting for resources";
+            if (msg && c->step) ui_step_update(c->step, msg);
+            else if (msg && c->ui) ui_infof(c->ui, "%s...", msg);
             free(last_state);
             last_state = gs_strdup(op.metadata_state);
         }
@@ -408,6 +437,7 @@ int cloud_wait_operation(CloudClient *c, const char *op_name)
         }
         operation_free(&op);
     }
+    c->quiet_retries = saved_quiet;
     free(last_state);
     free(url);
     return rc;
@@ -416,14 +446,18 @@ int cloud_wait_operation(CloudClient *c, const char *op_name)
 static int wait_for_running(CloudClient *c, Environment *out)
 {
     time_t deadline = time(NULL) + CLOUDSHELL_STARTUP_TIMEOUT_SECONDS;
+    int rc = -1;
+    int saved_quiet = c->quiet_retries;
+    c->quiet_retries = 1;
     for (;;) {
         Environment env;
         memset(&env, 0, sizeof(env));
-        if (cloud_get_environment(c, &env) != 0) return -1;
+        if (cloud_get_environment(c, &env) != 0) break;
         if (strcmp(env.state, "RUNNING") == 0) {
             environment_free(out);
             *out = env;
-            return 0;
+            rc = 0;
+            break;
         }
         if (strcmp(env.state, "DELETING") == 0 || strcmp(env.state, "STATE_UNSPECIFIED") == 0) {
             char *lower = gs_strdup(env.state ? env.state : "");
@@ -431,7 +465,7 @@ static int wait_for_running(CloudClient *c, Environment *out)
             gs_error_set("cloud shell is unavailable (state: %s)", lower);
             free(lower);
             environment_free(&env);
-            return -1;
+            break;
         }
         if (time(NULL) > deadline) {
             char *lower = gs_strdup(env.state ? env.state : "");
@@ -440,17 +474,18 @@ static int wait_for_running(CloudClient *c, Environment *out)
                          CLOUDSHELL_STARTUP_TIMEOUT_SECONDS, lower);
             free(lower);
             environment_free(&env);
-            return -1;
+            break;
         }
         environment_free(&env);
         sleep(2);
     }
+    c->quiet_retries = saved_quiet;
+    return rc;
 }
 
 int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out)
 {
     c->ui = ui;
-    if (ui) ui_infof(ui, "Preparing Cloud Shell session...\n");
 
     KeyManager km;
     if (keymanager_init(&km) != 0) return -1;
@@ -489,7 +524,10 @@ int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out)
     }
 
     if (strcmp(env.state, "RUNNING") != 0) {
-        Step *step = ui ? ui_step_start(ui, "Starting your Cloud Shell machine") : NULL;
+        /* The Go client wraps the start request, LRO polling and the RUNNING
+         * wait in a single Step.  Do the same: one spinner, no per-poll lines. */
+        Step *step = ui ? ui_step_start(ui, "Starting Cloud Shell") : NULL;
+        c->step = step;
         char *access_token = auth_token_valid(&c->token) ? gs_strdup(c->token.access_token) : gs_strdup("");
         Operation op;
         memset(&op, 0, sizeof(op));
@@ -499,7 +537,8 @@ int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out)
         if (rc == 0) rc = wait_for_running(c, &env);
         operation_free(&op);
         free(access_token);
-        if (step) { if (rc == 0) ui_step_done(step); else ui_step_fail(step); }
+        c->step = NULL;
+        if (step) ui_step_finish(step, rc == 0, rc == 0 ? "Cloud Shell ready" : NULL);
         if (rc != 0) { environment_free(&env); keymanager_free(&km); free(priv_path); free(pub_str); return -1; }
     }
 

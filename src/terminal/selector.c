@@ -110,6 +110,46 @@ static void rebuild_results(char **items, size_t n, const char *filter,
     if (*selected < 0 && count) *selected = 0;
 }
 
+/* Fit a line to the real terminal width, counting UTF-8 characters rather
+ * than bytes so emails and prompts stay readable on narrow SSH terminals. */
+static void fit_utf8(const char *src, int max_cols, char *dst, size_t dstsz)
+{
+    if (max_cols < 1) max_cols = 1;
+    size_t i = 0, o = 0;
+    int cols = 0;
+    while (src[i]) {
+        unsigned char c = (unsigned char)src[i];
+        size_t len = 1;
+        if (c >= 0xF0) len = 4;
+        else if (c >= 0xE0) len = 3;
+        else if (c >= 0xC0) len = 2;
+        size_t avail = strlen(src + i);
+        if (len > avail) len = 1;
+        if (cols + 1 >= max_cols && src[i + len]) {
+            if (o + 4 < dstsz) { memcpy(dst + o, "\342\200\246", 3); o += 3; }
+            break;
+        }
+        if (o + len + 4 >= dstsz) break;
+        memcpy(dst + o, src + i, len);
+        o += len; i += len; cols++;
+    }
+    dst[o] = '\0';
+}
+
+/* The chosen account is printed once, immediately above the next status line.
+ * No indentation and no blank lines are left between selection and progress. */
+static void print_answer(const char *question, const char *email)
+{
+    int cols = SELECTOR_DEFAULT_COLS, rows = SELECTOR_DEFAULT_ROWS;
+    if (tty_size(STDOUT_FILENO, &cols, &rows) != 0) {
+        cols = SELECTOR_DEFAULT_COLS;
+    }
+    char msg[1024], shown[1024];
+    snprintf(msg, sizeof(msg), "? %s: %s", question, email);
+    fit_utf8(msg, cols > 2 ? cols - 1 : 1, shown, sizeof(shown));
+    printf("\r\033[2K%s\n", shown);
+}
+
 static void clear_previous_frame(int printed)
 {
     if (printed <= 0) return;
@@ -267,7 +307,7 @@ static int terminal_select(const char *question, char **items, size_t n,
     /* Erase only the lines we own, then make the cursor visible again. */
     clear_previous_frame(printed);
     printf("\033[?25h");
-    if (rc == 0) printf("? %s: %s\n", question, items[*out_index]);
+    if (rc == 0) print_answer(question, items[*out_index]);
     else fprintf(stderr, "Canceled.\n");
     fflush(stdout);
 

@@ -324,6 +324,7 @@ static void init_context(Parsed *p)
     cli_ctx.no_color = p->no_color;
     cli_ctx.project = p->project ? gs_strdup(p->project) : gs_strdup("");
     ui_init(&cli_ctx.ui, p->verbose, p->no_color);
+    gs_retry_state_init(&cli_ctx.retry, NULL);
 }
 
 static void print_help_for(CmdId cmd)

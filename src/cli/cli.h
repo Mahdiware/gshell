@@ -11,6 +11,7 @@ typedef struct {
     int no_color;
     char *project;
     UI ui;
+    RetryState retry; /* one retry budget shared by HTTP and SSH stages */
 } CliContext;
 
 extern CliContext cli_ctx;
@@ -37,8 +38,10 @@ int cmd_complete(char **args, size_t n, int no_desc);
 int resolve_project(char **project);
 int prepare_cloud_shell(ConnectionInfo *out);
 int connect_cloud_shell(SSHClient *out);
-/* Verify SSH connectivity with bounded retries; no interactive terminal. */
-int verify_ssh_connectivity(ConnectionInfo *info, UI *ui);
+/* Verify SSH connectivity using the shared retry policy.  On success the
+ * connected client is returned in `out` and reused for the session. */
+int verify_ssh_connectivity(ConnectionInfo *info, UI *ui, RetryState *retry,
+                            Step *step, SSHClient *out);
 void report_transfer(const Result *res, int dry_run);
 
 /* Command help text. */

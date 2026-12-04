@@ -37,6 +37,7 @@ int prepare_cloud_shell(ConnectionInfo *out)
     CloudClient client;
     int rc = cloud_client_init(&client);
     if (rc != 0) return rc; /* preserve GS_ERR_NO_CREDENTIALS for the CLI hint */
+    client.retry = &cli_ctx.retry;
     if (cloud_prepare(&client, &cli_ctx.ui, out) != 0) {
         char *msg = gs_strdup(gs_error());
         gs_error_set("failed to prepare cloud shell session: %s", msg);
@@ -48,30 +49,79 @@ int prepare_cloud_shell(ConnectionInfo *out)
     return 0;
 }
 
-int verify_ssh_connectivity(ConnectionInfo *info, UI *ui)
-{
-    for (int attempt = 1; attempt <= 3; attempt++) {
-        SSHClient ssh;
-        memset(&ssh, 0, sizeof(ssh));
-        int rc = ssh_dial(info, &ssh);
-        if (rc == 0) { ssh_close(&ssh); return 0; }
+typedef struct {
+    ConnectionInfo *info;
+    SSHClient *out;
+} SshAttemptCtx;
 
-        char *reason = gs_strdup(gs_error());
-        /* Authentication failures are permanent; do not burn attempts. */
-        int permanent = strstr(reason, "authentication failed") != NULL ||
-                        strstr(reason, "public key authentication failed") != NULL;
-        if (permanent || attempt == 3) {
-            gs_error_set("SSH connection failed after %d attempt(s): %s", attempt, reason);
-            free(reason);
-            return -1;
-        }
-        int delay = 1 << (attempt - 1);
-        if (ui) ui_infof(ui, "SSH connection attempt %d failed: %s. Retrying in %d second%s...\n",
-                        attempt, strstr(reason, "SSL") ? "SSL connection error" : "connection not ready",
-                        delay, delay == 1 ? "" : "s");
-        free(reason);
-        usleep((useconds_t)delay * 1000000);
+/* The VM can accept SSH slightly after the API reports RUNNING, so a failed
+ * dial is retried with the same policy as every other transient failure.
+ * Authentication and DNS errors are permanent and stop immediately. */
+static int ssh_attempt(void *ctx, RetryEvent *event)
+{
+    SshAttemptCtx *a = ctx;
+    SSHClient ssh;
+    memset(&ssh, 0, sizeof(ssh));
+    if (ssh_dial(a->info, &ssh) == 0) {
+        *a->out = ssh;
+        return 0;
     }
+
+    char *reason = gs_strdup(gs_error());
+    if (strstr(reason, "authentication failed") ||
+        strstr(reason, "public key authentication failed") ||
+        strstr(reason, "failed to resolve"))
+        event->net_class = GS_NET_PERMANENT;
+    else if (strstr(reason, "timed out") || strstr(reason, "timeout"))
+        event->net_class = GS_NET_TIMEOUT;
+    else
+        event->net_class = GS_NET_CONNECT;
+    snprintf(event->lowlevel, sizeof(event->lowlevel), "%s", reason);
+    free(reason);
+    return -1;
+}
+
+typedef struct {
+    UI *ui;
+    Step *step;
+} SshProgressCtx;
+
+static void ssh_retry_progress(int attempt, const RetryEvent *event,
+                               long delay_ms, void *ctx)
+{
+    SshProgressCtx *p = ctx;
+    if (!p || !p->ui) return;
+    int sec = (int)((delay_ms + 500) / 1000);
+    if (sec < 1) sec = 1;
+    char status[128];
+    snprintf(status, sizeof(status), "retrying in %ds (attempt %d)", sec, attempt);
+    if (p->step) ui_step_update(p->step, status);
+    else if (!p->ui->err_tty) ui_infof(p->ui, "%s - %s", gs_retry_reason(event), status);
+}
+
+int verify_ssh_connectivity(ConnectionInfo *info, UI *ui, RetryState *retry,
+                            Step *step, SSHClient *out)
+{
+    RetryPolicy policy = gs_retry_default_policy();
+    policy.max_attempts = 3;
+    policy.base_delay_ms = 1000;
+    policy.max_delay_ms = 2000;
+    policy.jitter_percent = 0;
+
+    RetryState local;
+    RetryState *state = retry ? retry : &local;
+    if (retry) gs_retry_state_set_policy(state, &policy);
+    else gs_retry_state_init(&local, &policy);
+
+    SshAttemptCtx actx = { info, out };
+    SshProgressCtx pctx = { ui, step };
+    RetryEvent last;
+    if (gs_retry_run(state, ssh_attempt, &actx,
+                     ui ? ssh_retry_progress : NULL, &pctx, &last) == 0)
+        return 0;
+
+    const char *detail = last.lowlevel[0] ? last.lowlevel : gs_retry_reason(&last);
+    gs_error_set("SSH connection failed after %d attempt(s): %s", state->attempts, detail);
     return -1;
 }
 
@@ -81,13 +131,24 @@ int connect_cloud_shell(SSHClient *out)
     memset(&info, 0, sizeof(info));
     int rc = prepare_cloud_shell(&info);
     if (rc != 0) { connection_free(&info); return rc; }
-    ui_infof(&cli_ctx.ui, "Checking SSH connectivity...\n");
-    rc = verify_ssh_connectivity(&info, &cli_ctx.ui);
-    if (rc != 0) { connection_free(&info); return rc; }
-    ui_successf(&cli_ctx.ui, "Cloud Shell session established successfully.\n");
-    rc = ssh_dial(&info, out); /* dial again for the interactive session */
+
+    Step *step = ui_step_start_static(&cli_ctx.ui, "Checking SSH connectivity");
+    SSHClient ssh;
+    memset(&ssh, 0, sizeof(ssh));
+    rc = verify_ssh_connectivity(&info, &cli_ctx.ui, &cli_ctx.retry, step, &ssh);
+    if (rc != 0) {
+        ui_step_finish(step, 0, NULL);
+        connection_free(&info);
+        return rc;
+    }
+    /* Clear the in-place progress line before printing the permanent result. */
+    ui_step_finish(step, 1, NULL);
+    ui_successf(&cli_ctx.ui, "Cloud Shell session established successfully.");
     connection_free(&info);
-    return rc;
+
+    if (!out) { ssh_close(&ssh); return -1; }
+    *out = ssh;
+    return 0;
 }
 
 static char *plural(int n, const char *word)

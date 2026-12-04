@@ -1138,6 +1138,146 @@ static void test_http_retry(void)
     waitpid(srv, NULL, 0);
 }
 
+/* ---------- one retry budget across stages ---------- */
+static int scripted_left;
+static GsNetClass scripted_class = GS_NET_TIMEOUT;
+static int scripted_progress[32];
+static int scripted_progress_n;
+
+static int scripted_attempt(void *ctx, RetryEvent *event)
+{
+    (void)ctx;
+    if (scripted_left-- <= 0) return 0;
+    event->net_class = scripted_class;
+    event->curl_code = 28;
+    return -1;
+}
+
+static void scripted_progress_cb(int attempt, const RetryEvent *event,
+                                 long delay_ms, void *ctx)
+{
+    (void)event; (void)delay_ms; (void)ctx;
+    if (scripted_progress_n < 32)
+        scripted_progress[scripted_progress_n++] = attempt;
+}
+
+static void test_retry_state(void)
+{
+    RetryPolicy fast = gs_retry_default_policy();
+    fast.base_delay_ms = 1;
+    fast.max_delay_ms = 2;
+    fast.jitter_percent = 0;
+
+    RetryState state;
+    gs_retry_state_init(&state, &fast);
+    RetryEvent last;
+    scripted_progress_n = 0;
+    scripted_class = GS_NET_TIMEOUT;
+    scripted_left = 2; /* two timeouts, then success */
+
+    CHECK(gs_retry_run(&state, scripted_attempt, NULL,
+                       scripted_progress_cb, NULL, &last) == 0,
+          "timeout then success: %s", gs_error());
+    CHECK(scripted_progress_n == 2, "two retry status updates: %d", scripted_progress_n);
+    CHECK(scripted_progress_n == 2 && scripted_progress[0] == 1 &&
+          scripted_progress[1] == 2, "accurate retry counter: %d, %d",
+          scripted_progress_n ? scripted_progress[0] : -1,
+          scripted_progress_n > 1 ? scripted_progress[1] : -1);
+    CHECK(state.attempts == 3 && state.total_attempts == 3 && state.retries == 2,
+          "attempt totals: op=%d total=%d retries=%d",
+          state.attempts, state.total_attempts, state.retries);
+
+    /* Moving to the next internal stage must not reset the displayed counter. */
+    scripted_left = 1;
+    CHECK(gs_retry_run(&state, scripted_attempt, NULL,
+                       scripted_progress_cb, NULL, &last) == 0,
+          "second stage success");
+    CHECK(scripted_progress_n == 3 && scripted_progress[2] == 4,
+          "counter continues across stages: %d",
+          scripted_progress_n > 2 ? scripted_progress[2] : -1);
+    CHECK(state.total_attempts == 5 && state.retries == 3,
+          "global totals across stages: %d, %d", state.total_attempts, state.retries);
+
+    /* A successful stage produces no progress callback at all. */
+    scripted_left = 0;
+    int before = scripted_progress_n;
+    CHECK(gs_retry_run(&state, scripted_attempt, NULL,
+                       scripted_progress_cb, NULL, &last) == 0, "direct success");
+    CHECK(scripted_progress_n == before, "no retry status for direct success");
+
+    /* A transient SSL handshake failure behaves like any other retryable
+     * transport error; certificate verification failures never do. */
+    scripted_class = GS_NET_TLS_HANDSHAKE;
+    scripted_left = 1;
+    scripted_progress_n = 0;
+    CHECK(gs_retry_run(&state, scripted_attempt, NULL,
+                       scripted_progress_cb, NULL, &last) == 0,
+          "SSL handshake retry succeeded");
+    CHECK(scripted_progress_n == 1, "SSL handshake retried once");
+    scripted_class = GS_NET_TLS_VERIFY;
+    scripted_left = 3;
+    scripted_progress_n = 0;
+    int total_before = state.total_attempts;
+    CHECK(gs_retry_run(&state, scripted_attempt, NULL,
+                       scripted_progress_cb, NULL, &last) != 0,
+          "certificate verification is permanent");
+    CHECK(scripted_progress_n == 0 && state.total_attempts == total_before + 1,
+          "certificate error stops after one attempt");
+
+    /* Retry-After takes precedence over exponential backoff. */
+    CHECK(gs_retry_delay_ms(&fast, 1, 1) == 1000, "Retry-After 1s honored");
+    CHECK(gs_retry_delay_ms(&fast, 1, 0) == 1, "fast policy backoff");
+
+    scripted_class = GS_NET_TIMEOUT;
+}
+
+static void test_http_retry_state(void)
+{
+    RetryPolicy fast = gs_retry_default_policy();
+    fast.base_delay_ms = 1;
+    fast.max_delay_ms = 2;
+    fast.jitter_percent = 0;
+    RetryState state;
+    gs_retry_state_init(&state, &fast);
+
+    const char *responses[] = {
+        status_response(503, "", "unavailable"),
+        status_response(503, "", "unavailable"),
+        ok_response("{\"state\":\"RUNNING\"}")
+    };
+    uint16_t port = 0;
+    pid_t srv = mock_server(&port, responses, 3, NULL);
+    char url[160];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    HttpOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.state = &state;
+    opts.progress = scripted_progress_cb;
+    scripted_progress_n = 0;
+    HttpResult res;
+    int rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc == 0 && res.status == 200, "shared HTTP budget succeeded: %s", gs_error());
+    CHECK(scripted_progress_n == 2 && scripted_progress[0] == 1 &&
+          scripted_progress[1] == 2, "HTTP retry counter is global and unique: %d",
+          scripted_progress_n);
+    CHECK(state.total_attempts == 3 && state.retries == 2, "HTTP shared totals");
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    /* HTTP 429 with Retry-After: 1 waits one second, then succeeds. */
+    const char *limited[] = {
+        status_response(429, "Retry-After: 1\r\n", "slow down"),
+        ok_response("{}")
+    };
+    srv = mock_server(&port, limited, 2, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    scripted_progress_n = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc == 0 && scripted_progress_n == 1, "429 honored Retry-After");
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+}
+
 int main(void)
 {
     setenv("NO_COLOR", "1", 1);
@@ -1153,6 +1293,8 @@ int main(void)
     test_http_transport();
     test_retry_core();
     test_http_retry();
+    test_retry_state();
+    test_http_retry_state();
     test_result_and_ui();
     test_cli_output();
 

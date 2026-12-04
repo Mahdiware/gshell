@@ -45,8 +45,26 @@ typedef struct {
     char lowlevel[256];     /* libcurl error buffer / server body excerpt */
 } RetryEvent;
 
+/*
+ * One retry budget for a whole connection operation.  gs_retry_run() resets
+ * the per-operation attempt count on each call but keeps total_attempts and
+ * retries monotonically increasing, so a progress line never shows the
+ * counter jumping back to 1 when the flow moves to another internal stage.
+ */
+typedef struct {
+    RetryPolicy policy;
+    int attempts;        /* attempts in the current operation */
+    int total_attempts;  /* attempts across all operations (display counter) */
+    int retries;         /* retries across all operations */
+} RetryState;
+
 /* Default policy: 5 attempts, delays 0/1/2/4/8 seconds +/- jitter. */
 RetryPolicy gs_retry_default_policy(void);
+
+/* Initialize a state.  A NULL policy means gs_retry_default_policy(). */
+void gs_retry_state_init(RetryState *state, const RetryPolicy *policy);
+/* Replace the budget without resetting the accumulated counters. */
+void gs_retry_state_set_policy(RetryState *state, const RetryPolicy *policy);
 
 /* Map libcurl CURLcode to a retry class (defined in retry.c). */
 GsNetClass gs_net_class_from_curl(int curl_code, const char *error_buffer);
@@ -59,6 +77,19 @@ GsRetryDecision gs_retry_decide(const RetryPolicy *policy, const RetryEvent *eve
 /* Exponential delay in milliseconds for the failure after `attempt`
  * (1-based), optionally overridden by Retry-After from the server. */
 long gs_retry_delay_ms(const RetryPolicy *policy, int attempt, int retry_after_sec);
+
+typedef int (*GsRetryAttempt)(void *ctx, RetryEvent *event);
+typedef void (*GsRetryProgress)(int attempt, const RetryEvent *event,
+                                long delay_ms, void *ctx);
+
+/* The single retry loop used by HTTP and SSH.  `attempt` returns 0 on success
+ * and -1 on failure after filling `event`.  `progress` (if set) is called
+ * once before each bounded backoff sleep, with the *global* attempt number.
+ * Returns 0 on success, -1 on exhausted/permanent failure.  The final event
+ * is copied to `last_event` when non-NULL. */
+int gs_retry_run(RetryState *state, GsRetryAttempt attempt, void *attempt_ctx,
+                 GsRetryProgress progress, void *progress_ctx,
+                 RetryEvent *last_event);
 
 /* Short, user-facing description of a failure for progress messages. */
 const char *gs_retry_reason(const RetryEvent *event);

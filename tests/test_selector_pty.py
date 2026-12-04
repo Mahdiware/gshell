@@ -299,6 +299,34 @@ def test_interactive():
     shutil.rmtree(cfg)
 
 
+def test_narrow_layout():
+    # The account prompt and the chosen email must fit a narrow SSH terminal,
+    # and the answer must sit directly above the next status line.
+    cfg = setup_config(ACC, default="saynaa.lang@gmail.com", with_tokens=True)
+    s = Session([], {"XDG_CONFIG_HOME": cfg}, cols=36)
+    s.pump(0.8)
+    f = frames(s.out)
+    check(bool(f), "narrow selector rendered", repr(s.text[:200]))
+    if f:
+        check(all(len(line) <= 35 for line in f[-1]),
+              "selector lines fit narrow width", repr(f[-1]))
+    for ch in "mahdiware":
+        s.send(ch)
+        s.pump(0.08)
+    s.send("\r")
+    s.pump(1.0, until="? Choose Google account: mahdiware")
+    clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s.text)
+    answers = [line for line in clean.splitlines()
+               if line.startswith("? Choose Google account:")]
+    check(bool(answers) and answers[-1].startswith("? Choose Google account:") and
+          "mahdiware" in answers[-1],
+          "narrow selection printed once", repr(answers))
+    if answers:
+        check(len(answers[-1]) <= 36, "answer fits narrow width", repr(answers[-1]))
+    s.finish()
+    shutil.rmtree(cfg)
+
+
 def test_cp():
     # Multiple accounts: cp must show the selector before copying.
     cfg = setup_config(ACC, default="saynaa.lang@gmail.com", with_tokens=True)
@@ -346,6 +374,7 @@ def main():
     test_zero_accounts()
     test_one_account()
     test_interactive()
+    test_narrow_layout()
     test_cp()
     print("%d checks, %d failures" % (PASSED[0], len(FAILED)))
     return 1 if FAILED else 0

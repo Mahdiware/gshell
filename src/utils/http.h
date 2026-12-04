@@ -13,11 +13,13 @@ typedef struct {
 
 /*
  * Optional per-request retry behaviour.  All fields may be NULL / zero.
- * `progress` is called after each failed attempt that will be retried.
+ * `progress` is called after each failed attempt that will be retried.  When
+ * `state` is shared between requests, `attempt` is the global attempt number.
  */
 typedef struct {
     const RetryPolicy *policy;  /* NULL => gs_retry_default_policy() */
-    void (*progress)(int attempt, const RetryEvent *event, long delay_ms, void *ctx);
+    RetryState *state;          /* optional shared budget/display counter */
+    GsRetryProgress progress;   /* called once before each retry backoff */
     void *progress_ctx;
     int verbose;                /* include low-level libcurl detail in errors */
 } HttpOptions;

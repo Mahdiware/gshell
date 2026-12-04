@@ -18,6 +18,18 @@ RetryPolicy gs_retry_default_policy(void)
     return p;
 }
 
+void gs_retry_state_init(RetryState *state, const RetryPolicy *policy)
+{
+    if (!state) return;
+    memset(state, 0, sizeof(*state));
+    state->policy = policy ? *policy : gs_retry_default_policy();
+}
+
+void gs_retry_state_set_policy(RetryState *state, const RetryPolicy *policy)
+{
+    if (state && policy) state->policy = *policy;
+}
+
 GsNetClass gs_net_class_from_curl(int code, const char *error_buffer)
 {
     /* Certificate verification failures are permanent. Never retry them and
@@ -123,6 +135,45 @@ long gs_retry_delay_ms(const RetryPolicy *policy, int attempt, int retry_after_s
         if (delay < 0) delay = 0;
     }
     return delay;
+}
+
+int gs_retry_run(RetryState *state, GsRetryAttempt attempt, void *attempt_ctx,
+                 GsRetryProgress progress, void *progress_ctx,
+                 RetryEvent *last_event)
+{
+    if (!state || !attempt) return -1;
+    if (last_event) memset(last_event, 0, sizeof(*last_event));
+
+    /* Each operation gets its own budget, but the display counter is global. */
+    state->attempts = 0;
+    for (;;) {
+        RetryEvent event;
+        memset(&event, 0, sizeof(event));
+        state->attempts++;
+        state->total_attempts++;
+
+        if (attempt(attempt_ctx, &event) == 0) return 0;
+        if (last_event) *last_event = event;
+
+        GsRetryDecision decision = gs_retry_decide(&state->policy, &event);
+        if (decision != GS_RETRY_RETRY ||
+            state->attempts >= state->policy.max_attempts)
+            return -1;
+
+        long delay = gs_retry_delay_ms(&state->policy, state->attempts,
+                                       event.retry_after_sec);
+        state->retries++;
+        if (progress)
+            progress(state->total_attempts, &event, delay, progress_ctx);
+
+        /* Sleep in small slices so a signal can interrupt a long Retry-After. */
+        long remaining = delay;
+        while (remaining > 0) {
+            long slice = remaining > 1000 ? 1000 : remaining;
+            usleep((useconds_t)slice * 1000);
+            remaining -= slice;
+        }
+    }
 }
 
 const char *gs_retry_reason(const RetryEvent *event)

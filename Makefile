@@ -60,7 +60,8 @@ OBJ := $(SRC:.c=.o)
 LIB_OBJ := $(filter-out src/main.o,$(OBJ))
 BIN := gshell
 TEST_BIN := tests/test_runner
-DEPS := $(OBJ:.o=.d) $(TEST_BIN).d
+UI_PROBE := tests/ui_probe
+DEPS := $(OBJ:.o=.d) $(TEST_BIN).d $(UI_PROBE).d
 
 -include $(DEPS)
 
@@ -82,13 +83,17 @@ $(BIN): $(OBJ)
 $(TEST_BIN): tests/test_runner.c $(LIB_OBJ)
 	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) -o $@ tests/test_runner.c $(LIB_OBJ) $(LDLIBS)
 
+$(UI_PROBE): tests/ui_probe.c $(LIB_OBJ)
+	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) -o $@ tests/ui_probe.c $(LIB_OBJ) $(LDLIBS)
+
 test: CFLAGS += -O0 -g
-test: $(BIN) $(TEST_BIN)
+test: $(BIN) $(TEST_BIN) $(UI_PROBE)
 	./$(TEST_BIN)
 	@if command -v python3 >/dev/null 2>&1; then \
 		python3 tests/test_selector_pty.py ./$(BIN); \
+		python3 tests/test_ui_pty.py ./$(UI_PROBE); \
 	else \
-		echo "skip PTY selector tests (python3 not found)"; \
+		echo "skip PTY tests (python3 not found)"; \
 	fi
 
 install: $(BIN)
@@ -121,4 +126,4 @@ uninstall:
 	@echo "Removed the gshell executable; user configuration was preserved."
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN)
+	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN) $(UI_PROBE)

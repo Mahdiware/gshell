@@ -285,15 +285,29 @@ verification failures are **never** retried. TLS verification remains enabled �
 it is not disabled to hide handshake errors — and each attempt uses a fresh
 connection to avoid stale TLS sessions.
 
-Normal output is concise:
+All HTTP requests and the SSH dial share one retry budget and one retry loop
+(`gs_retry_run`).  Attempt numbers therefore keep increasing as the flow moves
+from environment lookup to startup to SSH, instead of restarting at 1 in every
+stage.  LRO polling and the `RUNNING` wait retry silently inside the startup
+spinner, the same way the Go client keeps its single `Starting your Cloud Shell
+machine` step spinning while it polls.
+
+Normal output is compact.  Retry status rewrites the current progress line in
+place; it never creates a new line, and a successful operation clears it:
 
 ```
-Preparing Cloud Shell session...
-Connection attempt 1 failed: SSL connection error. Retrying in 1 second...
-Connection attempt 2 failed: SSL connection error. Retrying in 2 seconds...
-Checking SSH connectivity...
-Cloud Shell session established successfully.
+? Choose Google account: mahdiware@gmail.com
+⠋ Starting Cloud Shell...
+⠹ Starting Cloud Shell... retrying in 2s (attempt 3)
+✓ Cloud Shell ready (50.7s)
+⠋ Checking SSH connectivity...
+✓ Cloud Shell session established successfully.
 ```
+
+When no retry is needed, only the spinner and the success line are printed.
+On a pipe or log file, retries are written as plain line-based messages with
+no terminal control sequences.  Progress and success lines are truncated to
+the actual terminal width, so narrow SSH sessions remain readable.
 
 If all attempts fail, the original error detail and the attempt count are
 preserved. Add `--verbose` for low-level libcurl error-buffer detail.
@@ -352,7 +366,12 @@ modify real credentials.
 
 The C suite covers retry classification and backoff (including simulated SSL
 handshake failures, DNS failures, connection resets, HTTP 429/500/503, retry
-limits, `Retry-After`, and recovery after a temporary failure).
+limits, `Retry-After`, and recovery after a temporary failure).  It also
+checks that one shared retry counter spans stages and that permanent errors
+stop immediately.  The PTY tests exercise the progress renderer at narrow and
+normal widths: in-place retries, no duplicate lines, clearing on success or
+failure, spinner shutdown, terminal restoration on interrupt, and plain
+non-TTY output.
 
 You can run the selector tests alone with:
 
