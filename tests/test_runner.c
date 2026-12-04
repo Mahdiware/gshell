@@ -1,9 +1,11 @@
 /* Unit and CLI-behaviour tests for the native gshell implementation. */
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -14,6 +16,7 @@
 #include "../src/utils/json.h"
 #include "../src/utils/crypto.h"
 #include "../src/utils/http.h"
+#include "../src/utils/retry.h"
 #include "../src/terminal/ui.h"
 #include "../src/auth/storage.h"
 #include "../src/auth/accounts.h"
@@ -875,6 +878,266 @@ static void test_cli_output(void)
     free(out);
 }
 
+/* ---------- retry policy / classification (no network) ---------- */
+static void test_retry_core(void)
+{
+    RetryPolicy p = gs_retry_default_policy();
+    CHECK(p.max_attempts == 5 && p.base_delay_ms == 1000 &&
+          p.max_delay_ms == 8000 && p.jitter_percent == 20, "default retry policy");
+
+    CHECK(gs_net_class_from_curl(35, "") == GS_NET_TLS_HANDSHAKE, "SSL connect error class");
+    CHECK(gs_net_class_from_curl(6, "") == GS_NET_DNS, "DNS class");
+    CHECK(gs_net_class_from_curl(7, "") == GS_NET_CONNECT, "connect class");
+    CHECK(gs_net_class_from_curl(28, "") == GS_NET_TIMEOUT, "timeout class");
+    CHECK(gs_net_class_from_curl(56, "") == GS_NET_RESET, "reset class");
+    CHECK(gs_net_class_from_curl(60, "") == GS_NET_TLS_VERIFY, "cert verification is permanent");
+    CHECK(gs_net_class_from_curl(3, "") == GS_NET_PERMANENT, "bad URL is permanent");
+
+    p.jitter_percent = 0;
+    CHECK(gs_retry_delay_ms(&p, 1, 0) == 1000, "delay 1");
+    CHECK(gs_retry_delay_ms(&p, 2, 0) == 2000, "delay 2");
+    CHECK(gs_retry_delay_ms(&p, 3, 0) == 4000, "delay 3");
+    CHECK(gs_retry_delay_ms(&p, 4, 0) == 8000, "delay 4");
+    CHECK(gs_retry_delay_ms(&p, 5, 0) == 8000, "delay capped");
+    CHECK(gs_retry_delay_ms(&p, 1, 3) == 3000, "Retry-After 3s");
+    CHECK(gs_retry_delay_ms(&p, 1, 100) == 30000, "Retry-After capped at 30s");
+
+    RetryEvent e;
+    memset(&e, 0, sizeof(e));
+    e.net_class = GS_NET_TLS_HANDSHAKE;
+    e.curl_code = 35;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_RETRY, "SSL handshake is retried");
+    CHECK(strcmp(gs_retry_reason(&e), "SSL connection error") == 0, "SSL friendly reason");
+    e.net_class = GS_NET_TLS_VERIFY;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_STOP, "TLS verification is never retried");
+    e.net_class = GS_NET_DNS;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_RETRY, "DNS is retried");
+    e.net_class = GS_NET_PERMANENT;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_STOP, "permanent curl error is not retried");
+
+    memset(&e, 0, sizeof(e));
+    e.http_status = 429;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_RETRY, "429 retried");
+    e.http_status = 500;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_RETRY, "500 retried");
+    e.http_status = 503;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_RETRY, "503 retried");
+    e.http_status = 504;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_RETRY, "504 retried");
+    e.http_status = 401;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_REFRESH, "401 refreshes credentials");
+    e.http_status = 403;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_STOP, "403 is permanent");
+    e.http_status = 404;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_STOP, "404 is permanent");
+    e.http_status = 400;
+    CHECK(gs_retry_decide(&p, &e) == GS_RETRY_STOP, "400 is permanent");
+
+    RetryPolicy one = p;
+    one.max_attempts = 1;
+    e.http_status = 503;
+    CHECK(gs_retry_decide(&one, &e) == GS_RETRY_STOP, "max_attempts=1 disables retry");
+
+    CHECK(gs_retry_after_seconds("3", time(NULL)) == 3, "Retry-After seconds");
+    char httpdate[128];
+    time_t now = time(NULL);
+    struct tm *tm = gmtime(&now);
+    strftime(httpdate, sizeof(httpdate), "%a, %d %b %Y %H:%M:%S GMT", tm);
+    CHECK(gs_retry_after_seconds(httpdate, now) == 0, "past HTTP-date");
+    strftime(httpdate, sizeof(httpdate), "%a, %d %b %Y %H:%M:%S GMT", tm);
+    CHECK(gs_retry_after_seconds("not-a-date", now) == 0, "invalid Retry-After");
+}
+
+/* Fork a loopback HTTP server that replies with a scripted response per
+ * connection. A response beginning with "DROP" closes without replying. */
+static pid_t mock_server(uint16_t *port, const char **responses, int n, const char *log_path)
+{
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 8) != 0) _exit(1);
+        socklen_t len = sizeof(addr);
+        getsockname(s, (struct sockaddr *)&addr, &len);
+        uint16_t p = ntohs(addr.sin_port);
+        if (write(fds[1], &p, sizeof(p)) != (ssize_t)sizeof(p)) _exit(1);
+        close(fds[1]);
+        for (int i = 0; i < n; i++) {
+            struct pollfd pfd = { s, POLLIN, 0 };
+            int pr = poll(&pfd, 1, 5000);
+            if (pr <= 0) break; /* avoid hanging when a test performs fewer requests */
+            int c = accept(s, NULL, NULL);
+            if (c < 0) _exit(1);
+            char req[8192];
+            ssize_t got = read(c, req, sizeof(req) - 1);
+            if (got > 0) {
+                req[got] = '\0';
+                if (log_path) {
+                    FILE *f = fopen(log_path, "a");
+                    if (f) {
+                        char *nl = strchr(req, '\n');
+                        size_t m = nl ? (size_t)(nl - req + 1) : (size_t)got;
+                        fwrite(req, 1, m, f);
+                        fclose(f);
+                    }
+                }
+            }
+            const char *resp = responses[i];
+            if (strncmp(resp, "DROP", 4) != 0) {
+                size_t rlen = strlen(resp);
+                ssize_t sent = write(c, resp, rlen);
+                (void)sent;
+            }
+            close(c);
+        }
+        close(s);
+        _exit(0);
+    }
+    close(fds[1]);
+    uint16_t p = 0;
+    ssize_t got = read(fds[0], &p, sizeof(p));
+    close(fds[0]);
+    if (got != (ssize_t)sizeof(p)) { waitpid(pid, NULL, 0); return -1; }
+    *port = p;
+    return pid;
+}
+
+/* Rotating buffers so a scripted array can hold several responses at once. */
+#define MOCK_BUFS 24
+static char mock_bufs[MOCK_BUFS][2048];
+static int mock_buf_next;
+
+static const char *ok_response(const char *body)
+{
+    char *buf = mock_bufs[mock_buf_next++ % MOCK_BUFS];
+    snprintf(buf, 2048,
+             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
+    return buf;
+}
+
+static const char *status_response(int status, const char *extra, const char *body)
+{
+    char *buf = mock_bufs[mock_buf_next++ % MOCK_BUFS];
+    snprintf(buf, 2048,
+             "HTTP/1.1 %d X\r\nContent-Type: application/json\r\n%s"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             status, extra ? extra : "", strlen(body), body);
+    return buf;
+}
+
+static int progress_calls;
+static void count_progress(int attempt, const RetryEvent *event, long delay_ms, void *ctx)
+{
+    (void)attempt; (void)event; (void)delay_ms; (void)ctx;
+    progress_calls++;
+}
+
+static void test_http_retry(void)
+{
+    RetryPolicy fast = gs_retry_default_policy();
+    fast.base_delay_ms = 1;
+    fast.max_delay_ms = 2;
+    fast.jitter_percent = 0;
+
+    /* 503 with Retry-After, then success. */
+    const char *r1[] = {
+        status_response(503, "Retry-After: 0\r\n", "unavailable"),
+        ok_response("{\"state\":\"RUNNING\"}"),
+    };
+    uint16_t port = 0;
+    pid_t srv = mock_server(&port, r1, 2, NULL);
+    char url[160];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/v1/users/me/environments/default", (unsigned)port);
+    HttpOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.policy = &fast;
+    opts.progress = count_progress;
+    progress_calls = 0;
+    HttpResult res;
+    int rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc == 0 && res.status == 200, "retry after 503 succeeded: %s", gs_error());
+    CHECK(progress_calls == 1, "one retry progress callback, got %d", progress_calls);
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    /* 429 then success. */
+    const char *r2[] = { status_response(429, "", "slow down"), ok_response("{}") };
+    srv = mock_server(&port, r2, 2, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    progress_calls = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc == 0 && progress_calls == 1, "429 retried then succeeded");
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    /* Three 500s then success: success after the fourth attempt. */
+    const char *r3[] = {
+        status_response(500, "", "x"), status_response(500, "", "x"),
+        status_response(500, "", "x"), ok_response("{}")
+    };
+    srv = mock_server(&port, r3, 4, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    progress_calls = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc == 0 && progress_calls == 3, "500 retried three times: %d", progress_calls);
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    /* Simulated connection reset (server closes without a response), then success. */
+    const char *r4[] = { "DROP", ok_response("{}") };
+    srv = mock_server(&port, r4, 2, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    progress_calls = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc == 0 && progress_calls == 1, "reset connection retried: %s", gs_error());
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    /* Permanent HTTP errors and 401 are never blindly retried. */
+    const char *r5[] = { status_response(403, "", "forbidden"), ok_response("{}") };
+    srv = mock_server(&port, r5, 2, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    progress_calls = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc != 0 && res.status == 403 && progress_calls == 0, "403 not retried");
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    const char *r6[] = { status_response(401, "", "unauthorized"), ok_response("{}") };
+    srv = mock_server(&port, r6, 2, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    progress_calls = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc != 0 && res.status == 401 && progress_calls == 0, "401 not retried without refresh");
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+
+    /* Retry limit: five failures stop; no sixth connection. */
+    const char *r7[] = {
+        status_response(503, "", "x"), status_response(503, "", "x"),
+        status_response(503, "", "x"), status_response(503, "", "x"),
+        status_response(503, "", "x")
+    };
+    srv = mock_server(&port, r7, 5, NULL);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+    progress_calls = 0;
+    rc = gs_http_request_with_options(url, "GET", NULL, NULL, 5, &opts, &res);
+    CHECK(rc != 0 && progress_calls == 4 && strstr(gs_error(), "after 5 attempt") != NULL,
+          "retry stopped at 5 attempts: %s", gs_error());
+    http_result_free(&res);
+    waitpid(srv, NULL, 0);
+}
+
 int main(void)
 {
     setenv("NO_COLOR", "1", 1);
@@ -888,6 +1151,8 @@ int main(void)
     test_account_resolution();
     test_keys();
     test_http_transport();
+    test_retry_core();
+    test_http_retry();
     test_result_and_ui();
     test_cli_output();
 

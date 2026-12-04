@@ -18,6 +18,8 @@ runtime is required.
 - Uploads and downloads with `gshell cp`, including recursive, sync, expand
   and dry-run modes.
 - Saved project selection, environment status and an `sshfs` command printer.
+- Automatic retry of transient HTTPS/DNS/connection failures with bounded
+  exponential backoff and jitter; certificate verification stays enabled.
 - Completion scripts for bash, zsh, fish and PowerShell.
 - Credentials and private keys written with restrictive file permissions.
 
@@ -42,21 +44,35 @@ Python 3 is optional. It is only needed to run the PTY-based selector tests.
 
 ## Installation
 
-Build from source and install the resulting binary:
+Build from source and install the resulting binary under `/opt/gshell`:
 
 ```sh
 make
 sudo make install
 ```
 
-`make install` copies `gshell` to `$(PREFIX)/bin`, with `PREFIX` defaulting to
-`/usr/local`. To install into your home directory instead:
+`make install` verifies the freshly built executable, copies it to
+`/opt/gshell/gshell`, and creates the PATH symlink
+`/usr/local/bin/gshell -> /opt/gshell/gshell`. The existing executable is
+replaced only after the staged binary passes its `--version` check, so a failed
+build never removes a working installation.
+
+If `/opt` is not writable and `sudo` is unavailable, install into your home
+directory instead and add `~/.local/bin` to your `PATH`:
 
 ```sh
-make install PREFIX="$HOME/.local"
+make install-user
 ```
 
-Make sure the install directory is on your `PATH`.
+Uninstalling removes only the executable and the symlink (when it still points
+at `/opt/gshell/gshell`). Configuration, OAuth tokens, the account registry and
+the SSH key are **never** placed in `/opt/gshell` and are preserved:
+
+```sh
+sudo make uninstall
+```
+
+For packaging, `DESTDIR`, `PREFIX`, `BINDIR` and `SYMLINK` can be overridden.
 
 ## Build from source
 
@@ -237,6 +253,56 @@ The leaf commands also accept `--no-descriptions` for shorter completions.
 `gshell help [command]`, `--help` and `--version` print the built-in CLI help
 and version information.
 
+## Automatic connection retry
+
+An intermittent `Error: failed to prepare cloud shell session: request to
+cloudshell failed: SSL connect error` was traced to libcurl's
+`CURLE_SSL_CONNECT_ERROR` (code 35) in the single-pass HTTP wrapper: a TLS
+handshake failure aborted the whole session initialization immediately. The
+error string was produced by `curl_easy_strerror()` and propagated unchanged;
+there was no retry, no error buffer with TLS detail, and no distinction between
+a transient handshake failure and a permanent certificate error. Repeating the
+same command later worked because the failure was transient at the
+connection/frontend level — not an authentication or project problem.
+
+GShell now routes every Cloud Shell HTTP request through one retry layer:
+
+| Attempt | Delay before attempt |
+|---|---|
+| 1 | immediate |
+| 2 | 1 second |
+| 3 | 2 seconds |
+| 4 | 4 seconds |
+| 5 | 8 seconds |
+
+Delays use bounded exponential backoff with +/-20% random jitter, and a
+`Retry-After` response header overrides the computed delay (capped at 30
+seconds). Retried failures are transient DNS errors, connection failures,
+TLS handshake errors, timeouts, resets, HTTP 408, 429 and retryable 5xx
+responses (500/502/503/504). An HTTP 401 refreshes the OAuth token once before a
+single retry; invalid credentials (403, `invalid_grant`) and TLS certificate
+verification failures are **never** retried. TLS verification remains enabled —
+it is not disabled to hide handshake errors — and each attempt uses a fresh
+connection to avoid stale TLS sessions.
+
+Normal output is concise:
+
+```
+Preparing Cloud Shell session...
+Connection attempt 1 failed: SSL connection error. Retrying in 1 second...
+Connection attempt 2 failed: SSL connection error. Retrying in 2 seconds...
+Checking SSH connectivity...
+Cloud Shell session established successfully.
+```
+
+If all attempts fail, the original error detail and the attempt count are
+preserved. Add `--verbose` for low-level libcurl error-buffer detail.
+
+The HTTP request timeout (15 s), environment startup timeout (180 s), operation
+timeout (600 s) and SSH timeouts (30 s) are separate. GShell waits for the API
+to report `RUNNING` before opening SSH, so an environment that is still
+starting is never mistaken for an authentication or TLS error.
+
 ## Configuration
 
 Project selection is resolved in this order:
@@ -281,7 +347,12 @@ make test
 
 This runs the C unit tests in `tests/test_runner.c` and the PTY selector tests
 in `tests/test_selector_pty.py`. The tests use temporary configuration
-directories and fake tokens; they do not need or modify real credentials.
+directories, fake tokens and a loopback mock HTTP server; they do not need or
+modify real credentials.
+
+The C suite covers retry classification and backoff (including simulated SSL
+handshake failures, DNS failures, connection resets, HTTP 429/500/503, retry
+limits, `Retry-After`, and recovery after a temporary failure).
 
 You can run the selector tests alone with:
 
@@ -310,7 +381,7 @@ depend on a live Google account and are not exercised by the automated suite.
 │   ├── session/       SSH session and remote command execution
 │   ├── terminal/      terminal state, output helpers and account selector
 │   ├── transfer/      SFTP upload, download and sync
-│   └── utils/         JSON, HTTP, crypto and string helpers
+│   └── utils/         JSON, HTTP, retry policy, crypto and string helpers
 └── tests/
     ├── test_runner.c
     └── test_selector_pty.py

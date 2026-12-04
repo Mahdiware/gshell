@@ -1,13 +1,12 @@
 #include "cloud.h"
 
 #include "keys.h"
+#include "../auth/accounts.h"
 #include "../utils/http.h"
 #include "../utils/json.h"
 
+#include <stdlib.h>
 #include <unistd.h>
-
-#define CLOUDSHELL_HTTP_TIMEOUT 30
-#define CLOUDSHELL_OP_TIMEOUT_SECONDS 600
 
 void environment_free(Environment *e)
 {
@@ -18,7 +17,7 @@ void environment_free(Environment *e)
 
 void operation_free(Operation *o)
 {
-    free(o->name); free(o->error_message); free(o->error_reason);
+    free(o->name); free(o->error_message); free(o->error_reason); free(o->metadata_state);
     memset(o, 0, sizeof(*o));
 }
 
@@ -31,11 +30,10 @@ void connection_free(ConnectionInfo *c)
 int cloud_client_init(CloudClient *c)
 {
     token_init(&c->token);
+    c->ui = NULL;
     int rc = auth_get_token(&c->token);
     if (rc == GS_ERR_NO_CREDENTIALS) return rc;
     if (rc != 0) {
-        /* Token refresh happens inside the authenticated HTTP transport, so
-         * the failing request is named in the error. */
         char *msg = gs_strdup(gs_error());
         gs_error_set("request to cloudshell failed: Get \"%s/%s\": %s",
                      CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT, msg);
@@ -44,7 +42,7 @@ int cloud_client_init(CloudClient *c)
     return rc;
 }
 
-void cloud_client_free(CloudClient *c) { token_free(&c->token); }
+void cloud_client_free(CloudClient *c) { token_free(&c->token); c->ui = NULL; }
 
 static int ensure_token(CloudClient *c)
 {
@@ -60,6 +58,113 @@ static const char *const *auth_headers(CloudClient *c, char **buf)
     headers[0] = *buf;
     headers[1] = NULL;
     return headers;
+}
+
+/* Force an OAuth refresh after Google rejects an otherwise valid token. */
+static int refresh_token(CloudClient *c)
+{
+    OAuthConfig conf;
+    oauth_config_init(&conf);
+    Token fresh;
+    token_init(&fresh);
+    if (c->token.refresh_token) fresh.refresh_token = gs_strdup(c->token.refresh_token);
+    int rc = oauth_refresh(&conf, c->token.refresh_token, &fresh);
+    if (rc == 0) {
+        Accounts *a = accounts_current();
+        const char *email = (a && a->active_email && *a->active_email) ? a->active_email : c->token.email;
+        token_free(&c->token);
+        c->token = fresh;
+        memset(&fresh, 0, sizeof(fresh));
+        auth_save_token(&c->token, email);
+    } else {
+        char *msg = gs_strdup(gs_error());
+        if (strstr(msg, "invalid_grant") || strstr(msg, "expired") || strstr(msg, "revoked"))
+            gs_error_set("authentication expired or was revoked; run `gshell auth login` to sign in again");
+        else gs_error_set("%s", msg);
+        free(msg);
+    }
+    token_free(&fresh);
+    oauth_config_free(&conf);
+    return rc;
+}
+
+/* Use the selected account's explicit resource name so session initialization
+ * always targets the account resolved by the centralized selector. */
+static char *environment_name(CloudClient *c)
+{
+    const char *email = NULL;
+    Accounts *a = accounts_current();
+    if (a && a->active_email && *a->active_email) email = a->active_email;
+    else if (c->token.email && *c->token.email) email = c->token.email;
+    if (!email || !*email || strchr(email, '/') || strchr(email, ' ')) {
+        char *fallback = NULL;
+        if (asprintf(&fallback, "%s/%s", CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT) < 0) return NULL;
+        return fallback;
+    }
+    char *name = NULL;
+    if (asprintf(&name, "users/%s/environments/default", email) < 0) return NULL;
+    return name;
+}
+
+static char *environment_url(CloudClient *c)
+{
+    char *name = environment_name(c);
+    char *url = NULL;
+    if (name) {
+        if (asprintf(&url, "%s/%s", CLOUDSHELL_BASE, name) < 0) url = NULL;
+        free(name);
+    }
+    return url;
+}
+
+static char *operation_url(const char *op_name)
+{
+    char *url = NULL;
+    if (asprintf(&url, "%s/%s", CLOUDSHELL_BASE, op_name) < 0) return NULL;
+    return url;
+}
+
+static void retry_progress(int attempt, const RetryEvent *event, long delay_ms, void *ctx)
+{
+    UI *ui = ctx;
+    if (!ui) return;
+    int sec = (int)((delay_ms + 500) / 1000);
+    if (sec < 1) sec = 1;
+    ui_infof(ui, "Connection attempt %d failed: %s. Retrying in %d second%s...\n",
+             attempt, gs_retry_reason(event), sec, sec == 1 ? "" : "s");
+}
+
+/* Central HTTP entry point for Cloud Shell calls. It applies the retry policy
+ * and performs at most one OAuth refresh when Google answers 401. */
+static int cloud_http(CloudClient *c, const char *url, const char *method, const char *payload,
+                      const char *content_type, HttpResult *out)
+{
+    memset(out, 0, sizeof(*out));
+    for (int auth_try = 0; auth_try < 2; auth_try++) {
+        char *header = NULL;
+        const char *const *auth = auth_headers(c, &header);
+        if (!auth) return -1;
+        const char *all[3];
+        int n = 0;
+        if (content_type) all[n++] = content_type;
+        all[n++] = auth[0];
+        all[n] = NULL;
+
+        HttpOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.progress = retry_progress;
+        opts.progress_ctx = c->ui;
+        opts.verbose = c->ui ? c->ui->verbose : 0;
+
+        int rc = gs_http_request_with_options(url, method, payload, all,
+                                              CLOUDSHELL_API_TIMEOUT_SECONDS, &opts, out);
+        free(header);
+        if (rc != 0) return -1;
+        if (out->status != 401) return 0;
+        http_result_free(out);
+        if (auth_try == 1 || refresh_token(c) != 0) return 0; /* caller reports 401 */
+    }
+    return 0;
 }
 
 char *environment_account(const Environment *e)
@@ -91,6 +196,8 @@ static void parse_operation(Operation *out, Json *j)
 {
     out->name = gs_strdup(json_get_str(j, "name", ""));
     out->done = json_get_bool(j, "done", 0);
+    Json *meta = json_get(j, "metadata");
+    if (meta && meta->type == J_OBJ) out->metadata_state = gs_strdup(json_get_str(meta, "state", ""));
     Json *err = json_get(j, "error");
     if (err && err->type == J_OBJ) {
         out->has_error = 1;
@@ -134,13 +241,10 @@ static int check_operation(Operation *op)
 
 int cloud_get_environment(CloudClient *c, Environment *out)
 {
-    char *header = NULL;
-    const char *const *headers = auth_headers(c, &header);
-    if (!headers) return -1;
-    char *url = NULL;
-    if (asprintf(&url, "%s/%s", CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT) < 0) url = NULL;
+    char *url = environment_url(c);
+    if (!url) { gs_error_set("failed to build cloud shell URL"); return -1; }
     HttpResult res;
-    int rc = gs_http_request(url, "GET", NULL, headers, CLOUDSHELL_HTTP_TIMEOUT, &res);
+    int rc = cloud_http(c, url, "GET", NULL, NULL, &res);
     if (rc != 0) {
         char *msg = gs_strdup(gs_error());
         gs_error_set("request to cloudshell failed: %s", msg);
@@ -165,7 +269,6 @@ int cloud_get_environment(CloudClient *c, Environment *out)
         json_free(j);
     }
     free(url);
-    free(header);
     http_result_free(&res);
     return rc;
 }
@@ -173,21 +276,14 @@ int cloud_get_environment(CloudClient *c, Environment *out)
 static int post_operation(CloudClient *c, const char *suffix, const char *payload,
                           const char *transport_error, const char *status_error, Operation *out)
 {
-    char *header = NULL;
-    const char *const *headers = auth_headers(c, &header);
-    if (!headers) return -1;
+    char *name = environment_name(c);
     char *url = NULL;
-    if (asprintf(&url, "%s/%s:%s", CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT, suffix) < 0) url = NULL;
-    const char *ct[] = { "Content-Type: application/json", NULL };
-    const char *all[4];
-    int n = 0;
-    all[n++] = ct[0];
-    if (header) all[n++] = header;
-    all[n] = NULL;
-    (void)headers;
-
+    if (name && asprintf(&url, "%s/%s:%s", CLOUDSHELL_BASE, name, suffix) < 0) url = NULL;
+    free(name);
+    if (!url) { gs_error_set("failed to build cloud shell URL"); return -1; }
+    const char *ct = "Content-Type: application/json";
     HttpResult res;
-    int rc = gs_http_request(url, "POST", payload ? payload : "{}", all, CLOUDSHELL_HTTP_TIMEOUT, &res);
+    int rc = cloud_http(c, url, "POST", payload ? payload : "{}", ct, &res);
     if (rc != 0) {
         char *msg = gs_strdup(gs_error());
         gs_error_set("%s: %s", transport_error, msg);
@@ -197,7 +293,7 @@ static int post_operation(CloudClient *c, const char *suffix, const char *payloa
         rc = -1;
     } else {
         Json *j = json_parse_string(res.body);
-        if (!j) { rc = -1; } /* json_parse_string already set the decoder error */
+        if (!j) { rc = -1; }
         else if (j->type != J_OBJ) {
             gs_error_set("failed to decode operation response: expected object"); rc = -1;
         }
@@ -205,7 +301,6 @@ static int post_operation(CloudClient *c, const char *suffix, const char *payloa
         json_free(j);
     }
     free(url);
-    free(header);
     http_result_free(&res);
     return rc;
 }
@@ -249,12 +344,13 @@ int cloud_authorize_environment(CloudClient *c)
     char *payload = NULL;
     if (asprintf(&payload, "{\"accessToken\":%s}", q) < 0) payload = NULL;
     free(q);
-    char *header = auth_bearer_header(&c->token);
-    const char *headers[] = { "Content-Type: application/json", header, NULL };
+    char *name = environment_name(c);
     char *url = NULL;
-    if (asprintf(&url, "%s/%s:authorize", CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT) < 0) url = NULL;
+    if (name && asprintf(&url, "%s/%s:authorize", CLOUDSHELL_BASE, name) < 0) url = NULL;
+    free(name);
+    if (!url) { free(payload); gs_error_set("failed to build cloud shell URL"); return -1; }
     HttpResult res;
-    int rc = gs_http_request(url, "POST", payload, headers, CLOUDSHELL_HTTP_TIMEOUT, &res);
+    int rc = cloud_http(c, url, "POST", payload, "Content-Type: application/json", &res);
     if (rc != 0) {
         char *msg = gs_strdup(gs_error());
         gs_error_set("authorize environment request failed: %s", msg);
@@ -263,20 +359,18 @@ int cloud_authorize_environment(CloudClient *c)
         gs_error_set("authorize environment failed (%d): %s", res.status, res.body);
         rc = -1;
     }
-    free(url); free(header); free(payload);
+    free(url); free(payload);
     http_result_free(&res);
     return rc;
 }
 
 int cloud_wait_operation(CloudClient *c, const char *op_name)
 {
-    char *header = NULL;
-    const char *const *headers = auth_headers(c, &header);
-    if (!headers) return -1;
-    char *url = NULL;
-    if (asprintf(&url, "%s/%s", CLOUDSHELL_BASE, op_name) < 0) url = NULL;
+    char *url = operation_url(op_name);
+    if (!url) { gs_error_set("failed to build operation URL"); return -1; }
     int rc = -1;
     time_t deadline = time(NULL) + CLOUDSHELL_OP_TIMEOUT_SECONDS;
+    char *last_state = NULL;
     for (;;) {
         if (time(NULL) > deadline) {
             gs_error_set("timed out waiting for cloud shell operation");
@@ -284,18 +378,29 @@ int cloud_wait_operation(CloudClient *c, const char *op_name)
         }
         sleep(1);
         HttpResult res;
-        if (gs_http_request(url, "GET", NULL, headers, CLOUDSHELL_HTTP_TIMEOUT, &res) != 0) {
-            rc = -1;
+        if (cloud_http(c, url, "GET", NULL, NULL, &res) != 0) {
             http_result_free(&res);
             break;
         }
         Json *j = json_parse_string(res.body);
         http_result_free(&res);
-        if (!j) { rc = -1; break; }
+        if (!j) break;
         Operation op;
         memset(&op, 0, sizeof(op));
         parse_operation(&op, j);
         json_free(j);
+
+        if (op.metadata_state && *op.metadata_state &&
+            (!last_state || strcmp(last_state, op.metadata_state) != 0)) {
+            if (c->ui) {
+                if (strcmp(op.metadata_state, "UNARCHIVING_DISK") == 0)
+                    ui_infof(c->ui, "Restoring your Cloud Shell disk...\n");
+                else if (strcmp(op.metadata_state, "AWAITING_COMPUTE_RESOURCES") == 0)
+                    ui_infof(c->ui, "Waiting for compute resources...\n");
+            }
+            free(last_state);
+            last_state = gs_strdup(op.metadata_state);
+        }
         if (op.done) {
             rc = check_operation(&op);
             operation_free(&op);
@@ -303,14 +408,14 @@ int cloud_wait_operation(CloudClient *c, const char *op_name)
         }
         operation_free(&op);
     }
+    free(last_state);
     free(url);
-    free(header);
     return rc;
 }
 
 static int wait_for_running(CloudClient *c, Environment *out)
 {
-    time_t deadline = time(NULL) + 90;
+    time_t deadline = time(NULL) + CLOUDSHELL_STARTUP_TIMEOUT_SECONDS;
     for (;;) {
         Environment env;
         memset(&env, 0, sizeof(env));
@@ -320,10 +425,19 @@ static int wait_for_running(CloudClient *c, Environment *out)
             *out = env;
             return 0;
         }
+        if (strcmp(env.state, "DELETING") == 0 || strcmp(env.state, "STATE_UNSPECIFIED") == 0) {
+            char *lower = gs_strdup(env.state ? env.state : "");
+            for (char *p = lower; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+            gs_error_set("cloud shell is unavailable (state: %s)", lower);
+            free(lower);
+            environment_free(&env);
+            return -1;
+        }
         if (time(NULL) > deadline) {
             char *lower = gs_strdup(env.state ? env.state : "");
             for (char *p = lower; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
-            gs_error_set("cloud shell did not start (state: %s)", lower);
+            gs_error_set("cloud shell did not start within %d seconds (state: %s)",
+                         CLOUDSHELL_STARTUP_TIMEOUT_SECONDS, lower);
             free(lower);
             environment_free(&env);
             return -1;
@@ -335,6 +449,9 @@ static int wait_for_running(CloudClient *c, Environment *out)
 
 int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out)
 {
+    c->ui = ui;
+    if (ui) ui_infof(ui, "Preparing Cloud Shell session...\n");
+
     KeyManager km;
     if (keymanager_init(&km) != 0) return -1;
     char *priv_path = NULL, *pub_str = NULL;

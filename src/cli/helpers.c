@@ -2,6 +2,8 @@
 
 #include "config_store.h"
 
+#include <unistd.h>
+
 int resolve_project(char **project)
 {
     const char *id = cli_ctx.project && *cli_ctx.project ? cli_ctx.project : getenv("GSHELL_PROJECT");
@@ -46,13 +48,44 @@ int prepare_cloud_shell(ConnectionInfo *out)
     return 0;
 }
 
+int verify_ssh_connectivity(ConnectionInfo *info, UI *ui)
+{
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        SSHClient ssh;
+        memset(&ssh, 0, sizeof(ssh));
+        int rc = ssh_dial(info, &ssh);
+        if (rc == 0) { ssh_close(&ssh); return 0; }
+
+        char *reason = gs_strdup(gs_error());
+        /* Authentication failures are permanent; do not burn attempts. */
+        int permanent = strstr(reason, "authentication failed") != NULL ||
+                        strstr(reason, "public key authentication failed") != NULL;
+        if (permanent || attempt == 3) {
+            gs_error_set("SSH connection failed after %d attempt(s): %s", attempt, reason);
+            free(reason);
+            return -1;
+        }
+        int delay = 1 << (attempt - 1);
+        if (ui) ui_infof(ui, "SSH connection attempt %d failed: %s. Retrying in %d second%s...\n",
+                        attempt, strstr(reason, "SSL") ? "SSL connection error" : "connection not ready",
+                        delay, delay == 1 ? "" : "s");
+        free(reason);
+        usleep((useconds_t)delay * 1000000);
+    }
+    return -1;
+}
+
 int connect_cloud_shell(SSHClient *out)
 {
     ConnectionInfo info;
     memset(&info, 0, sizeof(info));
     int rc = prepare_cloud_shell(&info);
     if (rc != 0) { connection_free(&info); return rc; }
-    rc = ssh_dial(&info, out);
+    ui_infof(&cli_ctx.ui, "Checking SSH connectivity...\n");
+    rc = verify_ssh_connectivity(&info, &cli_ctx.ui);
+    if (rc != 0) { connection_free(&info); return rc; }
+    ui_successf(&cli_ctx.ui, "Cloud Shell session established successfully.\n");
+    rc = ssh_dial(&info, out); /* dial again for the interactive session */
     connection_free(&info);
     return rc;
 }

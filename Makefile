@@ -1,8 +1,14 @@
 # Makefile for the native C implementation of gshell
 CC      ?= cc
 PKGCSV  ?= pkg-config
-PREFIX  ?= /usr/local
+# The default installation is /opt/gshell/gshell with a PATH symlink at
+# /usr/local/bin/gshell. Override PREFIX for packaging, or use install-user
+# when /opt cannot be written and sudo is unavailable.
+PREFIX  ?= /opt/gshell
+BINDIR  ?= $(PREFIX)
+SYMLINK ?= /usr/local/bin/gshell
 DESTDIR ?=
+SUDO    ?= $(shell test -w "$(dir $(PREFIX))" || echo sudo)
 
 LIBS_PKG := libcurl openssl libssh2
 CFLAGS_PKG := $(shell $(PKGCSV) --cflags $(LIBS_PKG) 2>/dev/null)
@@ -39,6 +45,7 @@ SRC := \
 	src/auth/accounts.c \
 	src/cloud/cloud.c \
 	src/cloud/keys.c \
+	src/utils/retry.c \
 	src/session/ssh_client.c \
 	src/terminal/tty.c \
 	src/terminal/ui.c \
@@ -57,7 +64,7 @@ DEPS := $(OBJ:.o=.d) $(TEST_BIN).d
 
 -include $(DEPS)
 
-.PHONY: all debug release clean test install
+.PHONY: all debug release clean test install install-user uninstall
 all: release
 
 release: CFLAGS += -O2
@@ -85,8 +92,33 @@ test: $(BIN) $(TEST_BIN)
 	fi
 
 install: $(BIN)
-	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/gshell
+	@test -x ./$(BIN) || { echo "gshell build failed; refusing to install" >&2; exit 1; }
+	./$(BIN) --version >/dev/null
+	@if [ -n "$(SUDO)" ] && ! command -v $(SUDO) >/dev/null 2>&1; then \
+		echo "Cannot write $(dir $(PREFIX)) and sudo is unavailable; use 'make install-user' instead." >&2; exit 1; \
+	fi
+	$(SUDO) install -d -m 0755 $(DESTDIR)$(BINDIR)
+	$(SUDO) install -m 0755 $(BIN) $(DESTDIR)$(BINDIR)/.gshell.new
+	$(SUDO) sh -c 'test -x "$(DESTDIR)$(BINDIR)/.gshell.new" && \
+		"$(DESTDIR)$(BINDIR)/.gshell.new" --version >/dev/null && \
+		mv -f "$(DESTDIR)$(BINDIR)/.gshell.new" "$(DESTDIR)$(BINDIR)/gshell"'
+	$(SUDO) ln -sfn $(DESTDIR)$(BINDIR)/gshell $(DESTDIR)$(SYMLINK)
+	@echo "Installed $(DESTDIR)$(BINDIR)/gshell and $(DESTDIR)$(SYMLINK)"
+	@echo "Configuration and credentials remain in \$$XDG_CONFIG_HOME/gshell (or ~/.config/gshell)."
+
+# Safe alternative when /opt is not writable and sudo cannot be used.
+install-user: $(BIN)
+	install -d -m 0755 $(HOME)/.local/bin
+	install -m 0755 $(BIN) $(HOME)/.local/bin/gshell
+	@echo "Installed $(HOME)/.local/bin/gshell; add $(HOME)/.local/bin to PATH."
+
+uninstall:
+	@if [ -L "$(DESTDIR)$(SYMLINK)" ] && \
+		[ "$$(readlink "$(DESTDIR)$(SYMLINK)")" = "$(DESTDIR)$(BINDIR)/gshell" ]; then \
+		$(SUDO) rm -f "$(DESTDIR)$(SYMLINK)"; \
+	fi
+	$(SUDO) rm -f $(DESTDIR)$(BINDIR)/gshell $(DESTDIR)$(BINDIR)/.gshell.new
+	@echo "Removed the gshell executable; user configuration was preserved."
 
 clean:
 	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN)

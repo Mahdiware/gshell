@@ -8,6 +8,11 @@
 #define CLOUDSHELL_BASE "https://cloudshell.googleapis.com/v1"
 #define DEFAULT_ENVIRONMENT "users/me/environments/default"
 
+/* Separate timeouts for the different phases of session initialization. */
+#define CLOUDSHELL_API_TIMEOUT_SECONDS 15
+#define CLOUDSHELL_STARTUP_TIMEOUT_SECONDS 180
+#define CLOUDSHELL_OP_TIMEOUT_SECONDS 600
+
 typedef struct {
     char *name;
     char *state;
@@ -24,6 +29,7 @@ typedef struct {
     int error_code;
     char *error_message;
     char *error_reason;
+    char *metadata_state; /* StartEnvironmentMetadata.state, when present */
 } Operation;
 
 typedef struct {
@@ -35,6 +41,7 @@ typedef struct {
 
 typedef struct {
     Token token;
+    UI *ui; /* optional: progress messages for retries and startup */
 } CloudClient;
 
 void environment_free(Environment *e);
@@ -52,6 +59,7 @@ int cloud_add_public_key(CloudClient *c, const char *public_key, Operation *out)
 int cloud_start_environment(CloudClient *c, const char *access_token, Operation *out);
 int cloud_authorize_environment(CloudClient *c);
 int cloud_wait_operation(CloudClient *c, const char *op_name);
+
 /* Prepare a Cloud Shell session and return its connection details. */
 int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out);
 
