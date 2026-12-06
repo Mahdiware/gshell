@@ -14,6 +14,7 @@ static const char *commands =
     "  completion        Generate the autocompletion script for the specified shell\n"
     "  config            Manage gshell configuration\n"
     "  cp                Copy files between your machine and Cloud Shell\n"
+    "  forward           Forward a local port to Cloud Shell\n"
     "  get-mount-command Print the sshfs command to mount Cloud Shell\n"
     "  help              Help about any command\n"
     "  run               Run a command on Cloud Shell\n"
@@ -28,6 +29,8 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
           "  gshell -k 10m                   # keep the session alive every 10 minutes\n"
           "  gshell --keep-alive 30          # keep the session alive every 30 seconds\n"
           "  gshell -k 1h                    # keep the session alive every hour\n"
+          "  gshell forward 8000            # forward local 8000 to remote 8000\n"
+          "  gshell forward 3000:8000       # forward local 3000 to remote 8000\n"
           "  gshell mahdiware                # connect using an account prefix\n"
           "  gshell run \"git status\"         # run a command in Cloud Shell\n"
           "  gshell status                   # show environment details\n"
@@ -203,6 +206,20 @@ void print_run_help(void)
     fputs("Usage:\n  gshell run <command...> [flags]\n\n", stdout);
     fputs("Examples:\n  gshell run ls -la\n  gshell run \"cd myproject && git status\"\n\n", stdout);
     fputs("Flags:\n  -h, --help   help for run\n\n", stdout);
+    fputs(global_flags, stdout);
+}
+
+void print_forward_help(void)
+{
+    fputs("Forward a local port to Cloud Shell and open an interactive session.\n\n"
+          "The listener binds to 127.0.0.1 only and uses the existing authenticated\n"
+          "SSH connection.  Type the same command inside the session to add more\n"
+          "forwards; all of them stop when the session ends.\n\n", stdout);
+    fputs("Usage:\n  gshell forward <local-port>[:<remote-port>] [flags]\n\n", stdout);
+    fputs("Examples:\n"
+          "  gshell forward 8000         # localhost:8000 -> remote:8000\n"
+          "  gshell forward 3000:8000    # localhost:3000 -> remote:8000\n\n", stdout);
+    fputs("Flags:\n  -h, --help   help for forward\n\n", stdout);
     fputs(global_flags, stdout);
 }
 

@@ -2,10 +2,14 @@
 
 #include "config_store.h"
 
+#include <stdio.h>
+
+#include "../session/port_forward.h"
+
 /* Keep-alive is activated by config.json's enabled flag or by a transient CLI
  * interval.  The CLI interval overrides the configured one for this run only;
  * the configured remote command is always reused and nothing is persisted. */
-static int session_keep_alive(KeepAliveSettings *out)
+int session_keep_alive_settings(KeepAliveSettings *out)
 {
     KeepAliveSettings configured;
     keep_alive_settings_init(&configured);
@@ -42,7 +46,7 @@ int cmd_session(void)
     if (resolve_project(&project) != 0) return -1;
 
     KeepAliveSettings ka;
-    int ka_rc = session_keep_alive(&ka);
+    int ka_rc = session_keep_alive_settings(&ka);
     if (ka_rc != 0) { free(project); return ka_rc; }
 
     SSHClient ssh;
@@ -58,6 +62,41 @@ int cmd_session(void)
     keep_alive_settings_free(&ka);
     free(project);
     return irc;
+}
+
+/* `gshell forward 8000` / `gshell forward 3000:8000` opens the normal
+ * interactive session with a local listener already attached.  More forwards
+ * can be added from inside that session by typing the same command; all of
+ * them live on this one SSH connection and die with it. */
+int cmd_forward(const char *spec)
+{
+    int local_port = 0, remote_port = 0;
+    if (port_forward_parse_spec(spec, &local_port, &remote_port) != 0) return -1;
+
+    char *project = NULL;
+    if (resolve_project(&project) != 0) return -1;
+    KeepAliveSettings ka;
+    int ka_rc = session_keep_alive_settings(&ka);
+    if (ka_rc != 0) { free(project); return ka_rc; }
+
+    SSHClient ssh;
+    memset(&ssh, 0, sizeof(ssh));
+    int rc = connect_cloud_shell(&ssh);
+    if (rc != 0) { keep_alive_settings_free(&ka); free(project); return rc; }
+
+    PortForwardManager *pf = port_forward_manager_new(&ssh);
+    rc = port_forward_add(pf, local_port, remote_port);
+    if (rc != 0) goto done;
+    printf("Forwarding localhost:%d -> remote:%d\n", local_port, remote_port);
+    fflush(stdout);
+    rc = ssh_forward_interactive(&ssh, project, ka.enabled ? &ka : NULL, cli_ctx.verbose, pf);
+
+done:
+    port_forward_manager_free(pf);
+    ssh_close(&ssh);
+    keep_alive_settings_free(&ka);
+    free(project);
+    return rc;
 }
 
 int cmd_run(char **args, size_t n)

@@ -1,4 +1,5 @@
 #include "ssh_client.h"
+#include "port_forward.h"
 
 #include "../terminal/tty.h"
 #include "../utils/util.h"
@@ -15,6 +16,8 @@
 
 static volatile sig_atomic_t got_winch = 0;
 static void on_winch(int sig) { (void)sig; got_winch = 1; }
+static volatile sig_atomic_t got_signal = 0;
+static void on_signal(int sig) { got_signal = (sig_atomic_t)sig; }
 
 static const char *ssh_last_error(LIBSSH2_SESSION *session, const char *fallback)
 {
@@ -87,7 +90,7 @@ static int budget_expired(EstablishBudget *b)
  * which case the channel is still allocated.  Retry it with the same short
  * waits under a bounded deadline.  This only closes the channel; the
  * authenticated SSH session and socket stay intact. */
-static void channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch)
+void ssh_channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch)
 {
     if (!c || !ch) return;
     EstablishBudget b;
@@ -287,48 +290,301 @@ static int request_pty(SSHClient *c, LIBSSH2_CHANNEL *ch, const char *term, int 
     return rc;
 }
 
+/* Local commands typed at the interactive prompt are recognised before they
+ * reach the remote shell.  Only a line that starts with the exact prefix is
+ * captured; control bytes and keystrokes while a full-screen application owns
+ * the terminal are passed through unchanged so normal shell, editor and
+ * Ctrl+C behaviour is preserved. */
+#define GS_FORWARD_PREFIX "gshell forward "
+#define GS_FORWARD_LINE_MAX 512
+
+typedef struct {
+    int state;              /* 0 = passthrough, 1 = prefix candidate, 2 = line */
+    size_t prefix_len;
+    char prefix[sizeof(GS_FORWARD_PREFIX)];
+    char line[GS_FORWARD_LINE_MAX];
+    size_t line_len;
+    int line_start;
+    int raw;
+    int passthrough;        /* a full-screen remote app owns the terminal */
+    char tail[24];          /* rolling tail of remote output for mode detection */
+    size_t tail_len;
+    PortForwardManager *pf;
+} InputScan;
+
+static int write_channel_bytes(SSHClient *c, LIBSSH2_CHANNEL *ch,
+                               const char *data, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = libssh2_channel_write(ch, data + off, len - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w == LIBSSH2_ERROR_EAGAIN) { wait_socket(c); continue; }
+        gs_error_set("failed to write to SSH channel: %s",
+                     ssh_last_error(c->session, "write failed"));
+        return -1;
+    }
+    return 0;
+}
+
+/* Give a partially captured line back to the remote shell unchanged.  This
+ * is used when the user types a terminal control character (Ctrl+C, Ctrl+D,
+ * Backspace, Tab, Escape/arrow keys) or when a full-screen application takes
+ * over the display: those bytes must keep their normal remote meaning. */
+static int abort_forward_capture(InputScan *scan, SSHClient *c, LIBSSH2_CHANNEL *ch,
+                                 char b)
+{
+    if (write_channel_bytes(c, ch, GS_FORWARD_PREFIX, sizeof(GS_FORWARD_PREFIX) - 1) != 0) return -1;
+    if (scan->line_len && write_channel_bytes(c, ch, scan->line, scan->line_len) != 0) return -1;
+    if (write_channel_bytes(c, ch, &b, 1) != 0) return -1;
+    scan->state = 0;
+    scan->prefix_len = 0;
+    scan->line_len = 0;
+    scan->line_start = (b == '\r' || b == '\n');
+    return 0;
+}
+
+/* Control bytes are interpreted by the remote terminal/shell, never by the
+ * forwarding scanner.  CR/LF are excluded: they terminate a captured line. */
+static int is_forward_control(unsigned char b)
+{
+    return (b < 0x20 && b != '\r' && b != '\n') || b == 0x7f;
+}
+
+/* vim, nano, top and similar programs switch the remote terminal to the
+ * alternate screen.  While that screen is active every keystroke belongs to
+ * the application, so in-band command interception must stand down.  This
+ * keeps normal editor/interactive-application input intact; leaving the
+ * alternate screen re-enables forwarding commands at the next prompt. */
+static void scan_output(InputScan *scan, SSHClient *c, LIBSSH2_CHANNEL *ch,
+                        const char *data, size_t len)
+{
+    if (!scan->pf || !len) return;
+    static const char *const on[]  = { "\033[?1049h", "\033[?47h", "\033[?1047h" };
+    static const char *const off[] = { "\033[?1049l", "\033[?47l", "\033[?1047l" };
+
+    /* A pattern can be wholly inside this read or split across the previous
+     * tail and the beginning of this one; check both. */
+    char boundary[sizeof(scan->tail) + 24];
+    size_t bn = scan->tail_len;
+    memcpy(boundary, scan->tail, bn);
+    size_t head = len < 24 ? len : 24;
+    memcpy(boundary + bn, data, head);
+    bn += head;
+
+    /* Keep a bounded sliding window across reads so a mode sequence split
+     * between two channel reads is still recognised. */
+    if (scan->tail_len + len <= sizeof(scan->tail)) {
+        memcpy(scan->tail + scan->tail_len, data, len);
+        scan->tail_len += len;
+    } else if (len >= sizeof(scan->tail)) {
+        memcpy(scan->tail, data + len - sizeof(scan->tail), sizeof(scan->tail));
+        scan->tail_len = sizeof(scan->tail);
+    } else {
+        size_t drop = scan->tail_len + len - sizeof(scan->tail);
+        memmove(scan->tail, scan->tail + drop, scan->tail_len - drop);
+        scan->tail_len -= drop;
+        memcpy(scan->tail + scan->tail_len, data, len);
+        scan->tail_len += len;
+    }
+
+    int enter = 0, leave = 0;
+    for (size_t i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+        size_t n = strlen(on[i]);
+        if ((bn >= n && memmem(boundary, bn, on[i], n)) ||
+            (len >= n && memmem(data, len, on[i], n))) enter = 1;
+        n = strlen(off[i]);
+        if ((bn >= n && memmem(boundary, bn, off[i], n)) ||
+            (len >= n && memmem(data, len, off[i], n))) leave = 1;
+    }
+    if (enter && !scan->passthrough) {
+        scan->passthrough = 1;
+        if (scan->state == 1) {
+            (void)write_channel_bytes(c, ch, scan->prefix, scan->prefix_len);
+        } else if (scan->state == 2) {
+            if (write_channel_bytes(c, ch, GS_FORWARD_PREFIX,
+                                    sizeof(GS_FORWARD_PREFIX) - 1) == 0 && scan->line_len)
+                (void)write_channel_bytes(c, ch, scan->line, scan->line_len);
+        }
+        scan->state = 0;
+        scan->prefix_len = 0;
+        scan->line_len = 0;
+        scan->tail_len = 0;
+    } else if (leave && scan->passthrough) {
+        scan->passthrough = 0;
+        scan->line_start = 1;
+        scan->tail_len = 0;
+    }
+}
+
+static void print_local(InputScan *scan, const char *text)
+{
+    fputs(text, stdout);
+    fputs(scan->raw ? "\r\n" : "\n", stdout);
+    fflush(stdout);
+}
+
+static void run_forward_line(InputScan *scan, PortForwardManager *pf)
+{
+    char spec[GS_FORWARD_LINE_MAX];
+    size_t n = scan->line_len;
+    while (n > 0 && (scan->line[n - 1] == ' ' || scan->line[n - 1] == '\t')) n--;
+    memcpy(spec, scan->line, n);
+    spec[n] = '\0';
+
+    char echo[GS_FORWARD_LINE_MAX + sizeof(GS_FORWARD_PREFIX)];
+    snprintf(echo, sizeof(echo), "%s%s", GS_FORWARD_PREFIX, spec);
+    print_local(scan, echo);
+
+    int local_port = 0, remote_port = 0;
+    if (port_forward_parse_spec(spec, &local_port, &remote_port) != 0 ||
+        port_forward_add(pf, local_port, remote_port) != 0) {
+        char msg[GS_FORWARD_LINE_MAX + 64];
+        snprintf(msg, sizeof(msg), "forward: %s", gs_error());
+        print_local(scan, msg);
+        return;
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Forwarding localhost:%d -> remote:%d",
+             local_port, remote_port);
+    print_local(scan, msg);
+}
+
+static int scan_input(InputScan *scan, SSHClient *c, LIBSSH2_CHANNEL *ch,
+                      const char *data, size_t len)
+{
+    static const char *prefix = GS_FORWARD_PREFIX;
+    if (scan->passthrough) return write_channel_bytes(c, ch, data, len);
+    for (size_t i = 0; i < len; i++) {
+        char b = data[i];
+        if (scan->state == 2) {
+            if (is_forward_control((unsigned char)b)) {
+                if (abort_forward_capture(scan, c, ch, b) != 0) return -1;
+                continue;
+            }
+            if (b == '\r' || b == '\n') {
+                if (scan->line_len > 0) {
+                    run_forward_line(scan, scan->pf);
+                    scan->state = 0;
+                    scan->prefix_len = 0;
+                    scan->line_len = 0;
+                    scan->line_start = 1;
+                } else if (abort_forward_capture(scan, c, ch, b) != 0) {
+                    /* Not a command we handle: give the whole line back to
+                     * the remote shell instead of swallowing it. */
+                    return -1;
+                }
+                continue;
+            }
+            if (scan->line_len + 1 < sizeof(scan->line)) scan->line[scan->line_len++] = b;
+            /* A line longer than the capture buffer is not ours to handle:
+             * hand it back to the remote shell byte-for-byte instead of
+             * silently dropping its tail. */
+            else if (abort_forward_capture(scan, c, ch, b) != 0) return -1;
+            continue;
+        }
+        if (scan->state == 1) {
+            if (b == prefix[scan->prefix_len]) {
+                scan->prefix[scan->prefix_len++] = b;
+                if (scan->prefix_len == sizeof(GS_FORWARD_PREFIX) - 1) {
+                    scan->state = 2;
+                    scan->line_len = 0;
+                }
+                continue;
+            }
+            if (write_channel_bytes(c, ch, prefix, scan->prefix_len) != 0) return -1;
+            scan->state = 0;
+            scan->prefix_len = 0;
+            scan->line_start = (b == '\r' || b == '\n');
+            if (write_channel_bytes(c, ch, &b, 1) != 0) return -1;
+            continue;
+        }
+        if (scan->line_start && b == prefix[0]) {
+            scan->state = 1;
+            scan->prefix_len = 1;
+            scan->prefix[0] = b;
+            scan->line_start = 0;
+            continue;
+        }
+        if (write_channel_bytes(c, ch, &b, 1) != 0) return -1;
+        scan->line_start = (b == '\r' || b == '\n');
+    }
+    return 0;
+}
+
 /* Copy data between local stdin/stdout/stderr and the SSH channel.  When a
  * keep-alive scheduler is active it is advanced from this same loop, so the
- * non-thread-safe libssh2 session is only ever touched by one thread. */
-static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *ka)
+ * non-thread-safe libssh2 session is only ever touched by one thread.
+ * Local forwards use the same poll set and are advanced here as well. */
+static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *ka,
+                PortForwardManager *pf, int raw, int verbose, int allow_intercept)
 {
     LIBSSH2_SESSION *s = c->session;
     int sock = (int)c->sock;
     int stdin_open = 1;
     unsigned char buf[32768];
     int eof_sent = 0;
+    InputScan scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.raw = raw;
+    /* Plain sessions must keep the remote shell untouched: in-band command
+     * interception is only enabled when the session was started by `gshell
+     * forward` (i.e. the caller supplied an already-configured manager). */
+    scan.pf = (interactive && allow_intercept) ? pf : NULL;
 
     while (!libssh2_channel_eof(ch)) {
-        struct pollfd fds[2];
+        if (got_signal) {
+            gs_error_set("interrupted by signal %d", (int)got_signal);
+            return -1;
+        }
+        struct pollfd fds[3 + GS_PF_MAX_LISTENERS + GS_PF_MAX_CONNECTIONS + 8];
+        size_t cap = sizeof(fds) / sizeof(fds[0]);
         fds[0].fd = sock;
         fds[0].events = POLLIN;
+        /* Only ask for writability when a tunnel actually has queued data;
+         * otherwise POLLOUT is always ready and would spin the loop. */
+        if (interactive && pf && port_forward_pending_out(pf)) fds[0].events |= POLLOUT;
         fds[0].revents = 0;
         fds[1].fd = STDIN_FILENO;
         fds[1].events = stdin_open ? POLLIN : 0;
         fds[1].revents = 0;
-        int n = poll(fds, stdin_open ? 2 : 1, 100);
+        size_t nfds = 2;
+        size_t pfn = interactive && pf ? port_forward_fill_pollfds(pf, fds + nfds, cap - nfds) : 0;
+        int n = poll(fds, (nfds + pfn), 100);
         if (n < 0) {
             if (errno == EINTR) continue;
             gs_error_set("I/O error: %s", strerror(errno));
             keep_alive_stop(ka);
             return -1;
         }
+        if (interactive && pf) port_forward_handle(pf, fds + nfds, pfn, verbose);
         /* One non-blocking step of the keep-alive command (if due).  It never
          * waits on the socket alone, so terminal input is not starved. */
         keep_alive_poll(ka);
         if (stdin_open && (fds[1].revents & (POLLIN | POLLHUP))) {
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
-                size_t off = 0;
-                while (off < (size_t)r) {
-                    ssize_t w = libssh2_channel_write(ch, (const char *)buf + off, (size_t)r - off);
-                    if (w > 0) { off += (size_t)w; continue; }
-                    if (w == LIBSSH2_ERROR_EAGAIN) { wait_socket(c); continue; }
-                    gs_error_set("failed to write to SSH channel: %s", ssh_last_error(s, "write failed"));
-                    return -1;
+                if (scan.pf) {
+                    if (scan_input(&scan, c, ch, (const char *)buf, (size_t)r) != 0) return -1;
+                } else {
+                    size_t off = 0;
+                    while (off < (size_t)r) {
+                        ssize_t w = libssh2_channel_write(ch, (const char *)buf + off, (size_t)r - off);
+                        if (w > 0) { off += (size_t)w; continue; }
+                        if (w == LIBSSH2_ERROR_EAGAIN) { wait_socket(c); continue; }
+                        gs_error_set("failed to write to SSH channel: %s", ssh_last_error(s, "write failed"));
+                        return -1;
+                    }
                 }
             } else if (r == 0 || (r < 0 && errno != EINTR)) {
                 stdin_open = 0;
+                /* An unfinished command line still belongs to the remote shell. */
+                if (scan.state == 1) write_channel_bytes(c, ch, scan.prefix, scan.prefix_len);
+                else if (scan.state == 2) {
+                    write_channel_bytes(c, ch, scan.prefix, sizeof(GS_FORWARD_PREFIX) - 1);
+                    write_channel_bytes(c, ch, scan.line, scan.line_len);
+                }
+                scan.state = 0;
                 if (!eof_sent) {
                     int rc;
                     do {
@@ -345,6 +601,7 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                 ssize_t r = libssh2_channel_read_ex(ch, stream, (char *)buf, sizeof(buf));
                 if (r > 0) {
                     read_any = 1;
+                    scan_output(&scan, c, ch, (const char *)buf, (size_t)r);
                     size_t off = 0;
                     int fd = stream == 0 ? STDOUT_FILENO : STDERR_FILENO;
                     while (off < (size_t)r) {
@@ -373,6 +630,7 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
         for (;;) {
             ssize_t r = libssh2_channel_read_ex(ch, stream, (char *)buf, sizeof(buf));
             if (r > 0) {
+                scan_output(&scan, c, ch, (const char *)buf, (size_t)r);
                 size_t off = 0;
                 int fd = stream == 0 ? STDOUT_FILENO : STDERR_FILENO;
                 while (off < (size_t)r) {
@@ -391,7 +649,7 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
 static int finish_channel(SSHClient *c, LIBSSH2_CHANNEL *ch)
 {
     int status = libssh2_channel_get_exit_status(ch);
-    channel_release(c, ch);
+    ssh_channel_release(c, ch);
     if (status < 0) {
         gs_error_set("wait: remote command exited without exit status or exit signal");
         return -1;
@@ -412,7 +670,7 @@ int ssh_capture(SSHClient *c, const char *command, char **stdout_text)
     }
     int rc = request_exec(c, ch, command);
     if (rc != 0) {
-        channel_release(c, ch);
+        ssh_channel_release(c, ch);
         gs_error_set("failed to expand remote path: %s", ssh_last_error(c->session, "exec failed"));
         return -1;
     }
@@ -431,7 +689,7 @@ int ssh_capture(SSHClient *c, const char *command, char **stdout_text)
         else break;
     }
     int status = libssh2_channel_get_exit_status(ch);
-    channel_release(c, ch);
+    ssh_channel_release(c, ch);
     if (status < 0) {
         str_free(&out);
         gs_error_set("wait: remote command exited without exit status or exit signal");
@@ -467,9 +725,9 @@ int ssh_run_command(SSHClient *c, const char *command, const char *project)
         remote = joined;
     }
     int rc = request_exec(c, ch, remote ? remote : "");
-    if (rc == 0) rc = pump(ch, c, 0, NULL);
+    if (rc == 0) rc = pump(ch, c, 0, NULL, NULL, 0, 0, 0);
     if (rc == 0) rc = finish_channel(c, ch);
-    else channel_release(c, ch);
+    else ssh_channel_release(c, ch);
     free(remote);
     return rc;
 }
@@ -522,7 +780,7 @@ static int ka_channel_exit_status(void *ctx, void *ch)
 static void ka_channel_free(void *ctx, void *ch)
 {
     KaAdapter *a = (KaAdapter *)ctx;
-    channel_release(a->c, (LIBSSH2_CHANNEL *)ch);
+    ssh_channel_release(a->c, (LIBSSH2_CHANNEL *)ch);
 }
 
 static long long ka_now_ms(void *ctx)
@@ -538,38 +796,64 @@ static void ka_log(void *ctx, const char *msg)
     fprintf(stderr, "%s\n", msg);
 }
 
-int ssh_interactive_ex(SSHClient *c, const char *project,
-                       const KeepAliveSettings *settings, int verbose)
+/* One implementation for a plain session and for a session started with
+ * forwarding.  The manager is always released before ssh_close() so every
+ * listener and direct-tcpip channel is closed while the session is alive. */
+static int interactive_impl(SSHClient *c, const char *project,
+                            const KeepAliveSettings *settings, int verbose,
+                            PortForwardManager *pf)
 {
+    int own_pf = 0;
+    if (!pf) {
+        pf = port_forward_manager_new(c);
+        own_pf = 1;
+    }
+    got_signal = 0;
+
     LIBSSH2_CHANNEL *ch = ssh_new_channel(c);
     if (!ch) {
         gs_error_set("failed to create SSH session: %s", ssh_last_error(c->session, "open failed"));
+        if (own_pf) port_forward_manager_free(pf);
         return -1;
     }
     int cols = 80, rows = 24;
     struct termios old_state;
     int raw = 0;
+    struct sigaction old_win, old_int, old_term, old_hup;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    /* Termination signals must run the same cleanup path as a normal exit,
+     * regardless of whether stdin is a terminal. */
+    sigaction(SIGINT, &sa, &old_int);
+    sigaction(SIGTERM, &sa, &old_term);
+    sigaction(SIGHUP, &sa, &old_hup);
     if (tty_isatty(STDIN_FILENO)) {
         if (tty_size(STDIN_FILENO, &cols, &rows) != 0) { cols = 80; rows = 24; }
         if (tty_make_raw(STDIN_FILENO, &old_state) != 0) {
             gs_error_set("failed to set raw terminal mode: %s", strerror(errno));
-            channel_release(c, ch);
+            ssh_channel_release(c, ch);
+            sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
+            sigaction(SIGHUP, &old_hup, NULL);
+            if (own_pf) port_forward_manager_free(pf);
             return -1;
         }
         raw = 1;
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_winch;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGWINCH, &sa, NULL);
+        sigaction(SIGWINCH, &sa, &old_win);
     }
     const char *term = getenv("TERM");
     if (!term || !*term) term = "xterm-256color";
     int rc = request_pty(c, ch, term, cols, rows);
     if (rc != 0) {
         gs_error_set("failed to allocate PTY: %s", ssh_last_error(c->session, "PTY request failed"));
-        channel_release(c, ch);
+        ssh_channel_release(c, ch);
+        if (raw) sigaction(SIGWINCH, &old_win, NULL);
+        sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
+        sigaction(SIGHUP, &old_hup, NULL);
         if (raw) tty_restore(STDIN_FILENO, &old_state);
+        if (own_pf) port_forward_manager_free(pf);
         return -1;
     }
     if (project && *project) {
@@ -584,8 +868,12 @@ int ssh_interactive_ex(SSHClient *c, const char *project,
     }
     if (rc != 0) {
         gs_error_set("failed to start shell: %s", ssh_last_error(c->session, "shell request failed"));
-        channel_release(c, ch);
+        ssh_channel_release(c, ch);
+        if (raw) sigaction(SIGWINCH, &old_win, NULL);
+        sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
+        sigaction(SIGHUP, &old_hup, NULL);
         if (raw) tty_restore(STDIN_FILENO, &old_state);
+        if (own_pf) port_forward_manager_free(pf);
         return -1;
     }
     /* Keep-alive starts only now: the SSH connection is authenticated and
@@ -608,14 +896,17 @@ int ssh_interactive_ex(SSHClient *c, const char *project,
         /* A failure to set up this auxiliary feature must not kill the
          * interactive session the user asked for. */
     }
-    rc = pump(ch, c, 1, ka);
+    /* Only a session opened by `gshell forward` owns in-band forwarding
+     * commands; a plain session must never intercept shell input. */
+    rc = pump(ch, c, 1, ka, pf, raw, verbose, !own_pf);
     keep_alive_free(ka);
     int status = libssh2_channel_get_exit_status(ch);
-    channel_release(c, ch);
-    if (raw) {
-        signal(SIGWINCH, SIG_DFL);
-        tty_restore(STDIN_FILENO, &old_state);
-    }
+    ssh_channel_release(c, ch);
+    if (raw) sigaction(SIGWINCH, &old_win, NULL);
+    sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
+    sigaction(SIGHUP, &old_hup, NULL);
+    if (raw) tty_restore(STDIN_FILENO, &old_state);
+    if (own_pf) port_forward_manager_free(pf);
     if (rc != 0) return rc;
     /* A real non-zero exit status is still an error, as is a shell exit
      * without any status. */
@@ -628,6 +919,19 @@ int ssh_interactive_ex(SSHClient *c, const char *project,
         return -1;
     }
     return 0;
+}
+
+int ssh_interactive_ex(SSHClient *c, const char *project,
+                       const KeepAliveSettings *settings, int verbose)
+{
+    return interactive_impl(c, project, settings, verbose, NULL);
+}
+
+int ssh_forward_interactive(SSHClient *c, const char *project,
+                            const KeepAliveSettings *settings, int verbose,
+                            PortForwardManager *pf)
+{
+    return interactive_impl(c, project, settings, verbose, pf);
 }
 
 int ssh_interactive(SSHClient *c, const char *project)

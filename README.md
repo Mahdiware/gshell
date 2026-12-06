@@ -16,6 +16,8 @@ runtime is required.
 - Interactive Cloud Shell session with a raw terminal and window resizing.
 - Native keep-alive that periodically executes a remote command on the *same*
   SSH connection, silently and without threads.
+- Local port forwarding on the *same* SSH connection, with listeners bound to
+  `127.0.0.1` only and cleanup tied to the session lifetime.
 - One-shot remote commands with `gshell run`.
 - Uploads and downloads with `gshell cp`, including recursive, sync, expand
   and dry-run modes.
@@ -97,6 +99,7 @@ gshell auth login
 gshell                            # choose an account and open a session
 gshell run "git status"
 gshell status
+gshell forward 8000            # interactive session with a local forward
 gshell cp ./project remote:~/
 ```
 
@@ -264,6 +267,45 @@ untrusted text in it.
 **Keep-alive maintains SSH session activity only.** It cannot guarantee that
 Google Cloud Shell will preserve a VM against Google's own inactivity or
 lifecycle policies, and it is not a substitute for a paid always-on instance.
+
+### `gshell forward <local-port>[:<remote-port>]`
+
+Opens the normal interactive Cloud Shell session and adds a local TCP listener
+before the session starts. Both forms are accepted:
+
+```sh
+gshell forward 8000         # localhost:8000 -> remote:8000
+gshell forward 3000:8000    # localhost:3000 -> remote:8000
+```
+
+The listener binds to `127.0.0.1` only. Each accepted connection opens a
+direct-tcpip channel on the **existing authenticated SSH session**; GShell does
+not open a second connection, start a background process, or add a forwarding
+management command. No separate `ssh` process is involved.
+
+The session remains fully interactive: `ls`, `pwd`, editors and Ctrl+C behave
+as usual. While in a forwarding session, type the same command again to add
+another forward; it is handled locally instead of being sent to the remote
+shell. In-band interception only applies to forwarding sessions, never to a
+plain `gshell` session, and it stands down automatically while a full-screen
+remote application (vim, nano, top, ...) owns the terminal; control keys such
+as Ctrl+C, Ctrl+D, Backspace, Tab and arrow keys keep their normal meaning.
+
+```
+$ gshell forward 8000
+Forwarding localhost:8000 -> remote:8000
+$ ls
+$ gshell forward 3000:8000
+Forwarding localhost:3000 -> remote:8000
+$ exit
+```
+
+Multiple forwards are tracked internally for that one session. On exit, SSH
+disconnection, or a termination signal, all listeners and forwarding channels
+are closed before the SSH connection is released. Invalid or unavailable local
+ports are reported as errors; no tunnel is created in that case. Keep-alive
+(`-k` / `keep_alive.enabled`) continues to run on the same connection while
+forwards are active.
 
 ### `gshell run <command...>`
 
@@ -457,6 +499,15 @@ You can run the selector tests alone with:
 
 ```sh
 python3 tests/test_selector_pty.py ./gshell
+```
+
+`tests/test_port_forward.c` exercises real SSH direct-tcpip channels against an
+sshd that accepts the test key. It skips itself when no test server is
+reachable; point it at one with `GS_TEST_SSH_HOST`, `GS_TEST_SSH_PORT`,
+`GS_TEST_SSH_USER` and `GS_TEST_SSH_KEY`:
+
+```sh
+GS_TEST_SSH_PORT=2222 GS_TEST_SSH_KEY=/path/to/test-key ./tests/test_port_forward
 ```
 
 Sign-in, token refresh, and successful `status`, `run`, `cp` and SSH sessions

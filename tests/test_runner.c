@@ -29,6 +29,7 @@
 #include "../src/cli/config_store.h"
 #include "../src/cli/cli.h"
 #include "../src/session/keep_alive.h"
+#include "../src/session/port_forward.h"
 #include "../src/transfer/sftp_client.h"
 
 static int failures = 0;
@@ -1778,6 +1779,23 @@ static void test_keep_alive_cli(void)
     free(out);
 }
 
+static void test_port_forward_spec(void)
+{
+    int l = 0, r = 0;
+    CHECK(port_forward_parse_spec("8000", &l, &r) == 0 && l == 8000 && r == 8000,
+          "single-port forwarding spec");
+    CHECK(port_forward_parse_spec("3000:8000", &l, &r) == 0 && l == 3000 && r == 8000,
+          "two-port forwarding spec");
+    CHECK(port_forward_parse_spec("65535:1", &l, &r) == 0 && l == 65535 && r == 1,
+          "port boundary values");
+    const char *bad[] = { "", " ", "abc", "0", "65536", "-1", "+1", "1:", ":1",
+                          "1:2:3", "1:0", "1:65536", "1.2", "8000:abc", "8000 " };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(port_forward_parse_spec(bad[i], &l, &r) != 0, "invalid spec accepted: \"%s\"", bad[i]);
+    CHECK(port_forward_parse_spec(NULL, &l, &r) != 0, "NULL spec accepted");
+    CHECK(port_forward_parse_spec("1", NULL, &r) != 0, "NULL out parameter accepted");
+}
+
 int main(void)
 {
     setenv("NO_COLOR", "1", 1);
@@ -1801,6 +1819,7 @@ int main(void)
     test_keep_alive_config();
     test_keep_alive_scheduler();
     test_keep_alive_cli();
+    test_port_forward_spec();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

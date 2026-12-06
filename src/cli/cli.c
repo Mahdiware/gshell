@@ -21,7 +21,7 @@ typedef enum {
     CMD_ACCOUNTS_DEFAULT, CMD_ACCOUNTS_REMOVE,
     CMD_AUTH, CMD_AUTH_LOGIN, CMD_AUTH_LOGOUT, CMD_AUTH_STATUS,
     CMD_CONFIG, CMD_CONFIG_SET, CMD_CONFIG_SHOW,
-    CMD_CP, CMD_RUN, CMD_STATUS, CMD_MOUNT,
+    CMD_CP, CMD_RUN, CMD_STATUS, CMD_MOUNT, CMD_FORWARD,
     CMD_COMPLETION, CMD_COMPLETION_BASH, CMD_COMPLETION_ZSH,
     CMD_COMPLETION_FISH, CMD_COMPLETION_POWERSHELL,
     CMD_HELP, CMD_COMPLETE
@@ -94,6 +94,7 @@ static CmdId find_next(CmdId cur, const char *name)
         if (strcmp(name, "cp") == 0) return CMD_CP;
         if (strcmp(name, "run") == 0) return CMD_RUN;
         if (strcmp(name, "status") == 0) return CMD_STATUS;
+        if (strcmp(name, "forward") == 0) return CMD_FORWARD;
         if (strcmp(name, "get-mount-command") == 0) return CMD_MOUNT;
         if (strcmp(name, "completion") == 0) return CMD_COMPLETION;
         if (strcmp(name, "help") == 0) return CMD_HELP;
@@ -366,6 +367,7 @@ static void print_help_for(CmdId cmd)
     case CMD_RUN: print_run_help(); return;
     case CMD_STATUS: print_status_help(); return;
     case CMD_MOUNT: print_mount_help(); return;
+    case CMD_FORWARD: print_forward_help(); return;
     case CMD_COMPLETION: print_completion_help(); return;
     case CMD_COMPLETION_BASH: print_completion_shell_help("bash"); return;
     case CMD_COMPLETION_ZSH: print_completion_shell_help("zsh"); return;
@@ -412,6 +414,7 @@ static int handle_help(Parsed *p)
     if (strcmp(topic, "run") == 0) { print_run_help(); return 0; }
     if (strcmp(topic, "status") == 0) { print_status_help(); return 0; }
     if (strcmp(topic, "get-mount-command") == 0) { print_mount_help(); return 0; }
+    if (strcmp(topic, "forward") == 0) { print_forward_help(); return 0; }
     if (strcmp(topic, "completion") == 0) {
         if (na < 2) { print_completion_help(); return 0; }
         const char *b = a[1];
@@ -460,7 +463,7 @@ static int levenshtein(const char *a, const char *b)
 static void unknown_command_error(const char *name)
 {
     static const char *const order[] = {
-        "accounts", "auth", "config", "cp", "get-mount-command", "run", "status",
+        "accounts", "auth", "config", "cp", "forward", "get-mount-command", "run", "status",
         "completion", "help"
     };
     Str s;
@@ -579,6 +582,12 @@ static int dispatch(CmdId cmd, Parsed *p)
             return -1;
         }
         return cmd_mount(p->pos[0]);
+    case CMD_FORWARD:
+        if (p->npos != 1) {
+            gs_error_set("accepts 1 arg(s), received %d", (int)p->npos);
+            return -1;
+        }
+        return cmd_forward(p->pos[0]);
     case CMD_COMPLETION:
     case CMD_COMPLETION_BASH: case CMD_COMPLETION_ZSH:
     case CMD_COMPLETION_FISH: case CMD_COMPLETION_POWERSHELL:
@@ -605,6 +614,7 @@ static int requires_account(CmdId cmd)
     case CMD_RUN:
     case CMD_STATUS:
     case CMD_MOUNT:
+    case CMD_FORWARD:
         return 1;
     default:
         return 0;
@@ -639,6 +649,7 @@ static int select_account(CmdId cmd, Parsed *p)
     if (cmd == CMD_CP && p->npos < 2) return 0;
     if (cmd == CMD_RUN && p->npos < 1) return 0;
     if (cmd == CMD_MOUNT && p->npos != 1) return 0;
+    if (cmd == CMD_FORWARD && p->npos != 1) return 0;
     /* With "--" or a lone "-", a root positional is not an account query.
      * Keep the historical missing-credentials error when none are registered. */
     if (root && !query && (p->dash_dash || (p->npos > 0 && !positional_is_query)) &&

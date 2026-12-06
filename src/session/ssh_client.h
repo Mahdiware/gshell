@@ -6,6 +6,8 @@
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 
+typedef struct PortForwardManager PortForwardManager;
+
 typedef struct {
     LIBSSH2_SESSION *session;
     libssh2_socket_t sock;
@@ -14,6 +16,9 @@ typedef struct {
 int ssh_dial(const ConnectionInfo *info, SSHClient *out);
 void ssh_close(SSHClient *c);
 LIBSSH2_CHANNEL *ssh_new_channel(SSHClient *c);
+/* Release a channel on the existing session, retrying EAGAIN with short
+ * bounded waits.  Used by keep-alive and by local forwarding. */
+void ssh_channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch);
 
 /* Execute a command and capture stdout (stderr discarded unless it fails). */
 int ssh_capture(SSHClient *c, const char *command, char **stdout_text);
@@ -25,5 +30,11 @@ int ssh_run_command(SSHClient *c, const char *command, const char *project);
 int ssh_interactive_ex(SSHClient *c, const char *project,
                        const KeepAliveSettings *keep_alive, int verbose);
 int ssh_interactive(SSHClient *c, const char *project);
+/* Interactive session that owns an already-configured set of local forwards.
+ * The manager is borrowed until the session ends; forwarding is driven from
+ * the same I/O loop and torn down before ssh_close(). */
+int ssh_forward_interactive(SSHClient *c, const char *project,
+                            const KeepAliveSettings *keep_alive, int verbose,
+                            PortForwardManager *pf);
 
 #endif /* GS_SSH_CLIENT_H */

@@ -12,6 +12,7 @@ static const Candidate root_cmds[] = {
     { "completion", NULL, "Generate the autocompletion script for the specified shell" },
     { "config", NULL, "Manage gshell configuration" },
     { "cp", NULL, "Copy files between your machine and Cloud Shell" },
+    { "forward", NULL, "Forward a local port to Cloud Shell" },
     { "get-mount-command", NULL, "Print the sshfs command to mount Cloud Shell" },
     { "help", NULL, "Help about any command" },
     { "run", NULL, "Run a command on Cloud Shell" },
@@ -199,7 +200,7 @@ int cmd_complete(char **args, size_t n, int no_desc)
     }
     /* Known leaf commands accept arbitrary arguments (file names etc.). */
     static const char *const leaves[] = {
-        "accounts", "cp", "get-mount-command", "run", "status", "auth", "config",
+        "accounts", "cp", "forward", "get-mount-command", "run", "status", "auth", "config",
         "completion", "help"
     };
     for (size_t i = 0; i < sizeof(leaves) / sizeof(leaves[0]); i++) {

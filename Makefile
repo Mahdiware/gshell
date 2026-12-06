@@ -51,6 +51,7 @@ SRC := \
 	src/utils/retry.c \
 	src/session/ssh_client.c \
 	src/session/keep_alive.c \
+	src/session/port_forward.c \
 	src/terminal/tty.c \
 	src/terminal/ui.c \
 	src/terminal/selector.c \
@@ -65,8 +66,9 @@ LIB_OBJ := $(filter-out src/main.o,$(OBJ))
 BIN := gshell
 TEST_BIN := tests/test_runner
 SSH_TEST_BIN := tests/test_ssh_establish
+PF_TEST_BIN := tests/test_port_forward
 UI_PROBE := tests/ui_probe
-DEPS := $(OBJ:.o=.d) $(TEST_BIN).d $(SSH_TEST_BIN).d $(UI_PROBE).d
+DEPS := $(OBJ:.o=.d) $(TEST_BIN).d $(SSH_TEST_BIN).d $(PF_TEST_BIN).d $(UI_PROBE).d
 
 -include $(DEPS)
 
@@ -105,13 +107,17 @@ SSH_WRAP_FLAGS := $(foreach s,$(SSH_WRAPS),-Wl$(comma)--wrap=$(s))
 $(SSH_TEST_BIN): tests/test_ssh_establish.c $(LIB_OBJ)
 	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) $(SSH_WRAP_FLAGS) -o $@ tests/test_ssh_establish.c $(LIB_OBJ) $(LDLIBS)
 
+$(PF_TEST_BIN): tests/test_port_forward.c $(LIB_OBJ)
+	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) -o $@ tests/test_port_forward.c $(LIB_OBJ) $(LDLIBS)
+
 $(UI_PROBE): tests/ui_probe.c $(LIB_OBJ)
 	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) -o $@ tests/ui_probe.c $(LIB_OBJ) $(LDLIBS)
 
 test: CFLAGS += -O0 -g
-test: $(BIN) $(TEST_BIN) $(SSH_TEST_BIN) $(UI_PROBE)
+test: $(BIN) $(TEST_BIN) $(SSH_TEST_BIN) $(PF_TEST_BIN) $(UI_PROBE)
 	./$(TEST_BIN)
 	./$(SSH_TEST_BIN)
+	./$(PF_TEST_BIN)
 	@if command -v python3 >/dev/null 2>&1; then \
 		python3 tests/test_selector_pty.py ./$(BIN); \
 		python3 tests/test_ui_pty.py ./$(UI_PROBE); \
@@ -149,4 +155,4 @@ uninstall:
 	@echo "Removed the gshell executable; user configuration was preserved."
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN) $(SSH_TEST_BIN) $(UI_PROBE)
+	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN) $(SSH_TEST_BIN) $(PF_TEST_BIN) $(UI_PROBE)
