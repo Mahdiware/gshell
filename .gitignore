@@ -6,6 +6,7 @@
 *.out
 /gshell
 /tests/test_runner
+/tests/test_ssh_establish
 /tests/ui_probe
 
 # Compiler dependency files and coverage data

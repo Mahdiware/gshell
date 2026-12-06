@@ -32,6 +32,9 @@ Json *json_at(const Json *arr, size_t i);
 
 void json_free(Json *j);
 
+/* Serialize a JSON tree (pretty printed, malloc'd). Numeric literals keep
+ * their original spelling so config saves never change unrelated values. */
+char *json_write(const Json *j);
 /* Return a malloc'd, quoted JSON string (with surrounding quotes). */
 char *json_quote(const char *s);
 /* Append a JSON string field to a Str; indent is written before the key. */

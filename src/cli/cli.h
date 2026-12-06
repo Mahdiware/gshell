@@ -12,6 +12,9 @@ typedef struct {
     char *project;
     UI ui;
     RetryState retry; /* one retry budget shared by HTTP and SSH stages */
+    /* Root-command --keep-alive/-k: transient for this execution only. */
+    int keep_alive_cli;
+    long long keep_alive_cli_interval;
 } CliContext;
 
 extern CliContext cli_ctx;

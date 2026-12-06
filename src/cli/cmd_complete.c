@@ -53,6 +53,7 @@ static const Candidate global_flags[] = {
 static const Candidate root_flags[] = {
     { "--account", "-a", "Google account email or prefix to use" },
     { "--help", "-h", "help for gshell" },
+    { "--keep-alive", "-k", "Execute the configured remote command at this interval (s/m/h)" },
     { "--no-color", NULL, "Disable colored output" },
     { "--project", NULL, "Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)" },
     { "--verbose", NULL, "Show detailed output" },

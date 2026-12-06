@@ -291,6 +291,74 @@ void json_free(Json *j)
     free(j);
 }
 
+static void json_indent(Str *out, int depth)
+{
+    for (int i = 0; i < depth; i++) str_append(out, "  ");
+}
+
+static void json_write_value(Str *out, const Json *j, int depth)
+{
+    if (!j) { str_append(out, "null"); return; }
+    switch (j->type) {
+    case J_NULL:
+        str_append(out, "null");
+        break;
+    case J_BOOL:
+        str_append(out, j->boolean ? "true" : "false");
+        break;
+    case J_NUM:
+        if (j->num_raw && *j->num_raw) str_append(out, j->num_raw);
+        else {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.17g", j->num);
+            str_append(out, buf);
+        }
+        break;
+    case J_STR: {
+        char *q = json_quote(j->str ? j->str : "");
+        str_append(out, q);
+        free(q);
+        break;
+    }
+    case J_ARR:
+        if (j->n == 0) { str_append(out, "[]"); break; }
+        str_append(out, "[\n");
+        for (size_t i = 0; i < j->n; i++) {
+            json_indent(out, depth + 1);
+            json_write_value(out, j->items[i], depth + 1);
+            if (i + 1 < j->n) str_append(out, ",");
+            str_append(out, "\n");
+        }
+        json_indent(out, depth);
+        str_append(out, "]");
+        break;
+    case J_OBJ:
+        if (j->n == 0) { str_append(out, "{}"); break; }
+        str_append(out, "{\n");
+        for (size_t i = 0; i < j->n; i++) {
+            json_indent(out, depth + 1);
+            char *q = json_quote(j->keys[i] ? j->keys[i] : "");
+            str_append(out, q);
+            free(q);
+            str_append(out, ": ");
+            json_write_value(out, j->items[i], depth + 1);
+            if (i + 1 < j->n) str_append(out, ",");
+            str_append(out, "\n");
+        }
+        json_indent(out, depth);
+        str_append(out, "}");
+        break;
+    }
+}
+
+char *json_write(const Json *j)
+{
+    Str out;
+    str_init(&out);
+    json_write_value(&out, j, 0);
+    return str_take(&out);
+}
+
 char *json_quote(const char *s)
 {
     Str out;

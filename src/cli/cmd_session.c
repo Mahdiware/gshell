@@ -1,15 +1,61 @@
 #include "cli.h"
 
+#include "config_store.h"
+
+/* Keep-alive is activated by config.json's enabled flag or by a transient CLI
+ * interval.  The CLI interval overrides the configured one for this run only;
+ * the configured remote command is always reused and nothing is persisted. */
+static int session_keep_alive(KeepAliveSettings *out)
+{
+    KeepAliveSettings configured;
+    keep_alive_settings_init(&configured);
+    int have_config = (config_load_keep_alive_unvalidated(&configured) == 0);
+
+    if (!have_config && !cli_ctx.keep_alive_cli) {
+        keep_alive_settings_free(&configured);
+        return -1;
+    }
+    if (have_config && !cli_ctx.keep_alive_cli && configured.enabled && !configured.valid) {
+        gs_error_set("%s", configured.error ? configured.error : "invalid keep-alive configuration");
+        keep_alive_settings_free(&configured);
+        return -1;
+    }
+    /* A bad stored interval cannot block an explicit CLI request, but an
+     * invalid stored command must never be executed: fall back to the
+     * built-in command in that case. */
+    if (have_config && cli_ctx.keep_alive_cli && !configured.valid &&
+        keep_alive_validate_command(configured.command) != 0) {
+        gs_error_clear();
+        free(configured.command);
+        configured.command = gs_strdup(GS_KA_DEFAULT_COMMAND);
+    }
+    int rc = keep_alive_resolve(have_config ? &configured : NULL,
+                                cli_ctx.keep_alive_cli,
+                                cli_ctx.keep_alive_cli_interval, out);
+    keep_alive_settings_free(&configured);
+    return rc;
+}
+
 int cmd_session(void)
 {
     char *project = NULL;
     if (resolve_project(&project) != 0) return -1;
+
+    KeepAliveSettings ka;
+    int ka_rc = session_keep_alive(&ka);
+    if (ka_rc != 0) { free(project); return ka_rc; }
+
     SSHClient ssh;
     memset(&ssh, 0, sizeof(ssh));
     int rc = connect_cloud_shell(&ssh);
-    if (rc != 0) { free(project); return rc; }
-    int irc = ssh_interactive(&ssh, project);
+    if (rc != 0) {
+        keep_alive_settings_free(&ka);
+        free(project);
+        return rc;
+    }
+    int irc = ssh_interactive_ex(&ssh, project, ka.enabled ? &ka : NULL, cli_ctx.verbose);
     ssh_close(&ssh);
+    keep_alive_settings_free(&ka);
     free(project);
     return irc;
 }

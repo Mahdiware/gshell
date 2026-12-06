@@ -1,4 +1,5 @@
 /* Unit and CLI-behaviour tests for the native gshell implementation. */
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +27,8 @@
 #include "../src/cloud/cloud.h"
 #include "../src/cloud/keys.h"
 #include "../src/cli/config_store.h"
+#include "../src/cli/cli.h"
+#include "../src/session/keep_alive.h"
 #include "../src/transfer/sftp_client.h"
 
 static int failures = 0;
@@ -1278,6 +1281,503 @@ static void test_http_retry_state(void)
     waitpid(srv, NULL, 0);
 }
 
+/* ---------- native keep-alive: interval parsing ---------- */
+static void test_keep_alive_interval(void)
+{
+    struct { const char *text; long long want; } good[] = {
+        { "10", 10 }, { "10s", 10 }, { "5m", 300 }, { "2h", 7200 },
+        { "1h", 3600 }, { "1", 1 }, { "60s", 60 }, { "1m", 60 }
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        long long got = -1;
+        CHECK(keep_alive_parse_interval(good[i].text, &got) == 0 && got == good[i].want,
+              "interval %s -> %lld, want %lld", good[i].text, got, good[i].want);
+    }
+
+    const char *bad[] = {
+        "", "0", "0s", "0m", "0h", "10x", "1d", "s", "m", "h", "10S", "10M",
+        "-5", "+5", " 10", "10 ", "10ss", "10.5", "10ms", "abc", "1_000",
+        "999999999999999999999999", "9223372036854775807h", "9223372036854775808s",
+        "18446744073709551615"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        long long got = 0;
+        CHECK(keep_alive_parse_interval(bad[i], &got) != 0,
+              "invalid interval accepted: %s", bad[i]);
+    }
+    long long v = 0;
+    CHECK(keep_alive_parse_interval("10d", &v) != 0 && strstr(gs_error(), "unit") != NULL,
+          "unsupported suffix message: %s", gs_error());
+    CHECK(keep_alive_parse_interval("0", &v) != 0 && strstr(gs_error(), "greater than zero") != NULL,
+          "zero message: %s", gs_error());
+    CHECK(keep_alive_parse_interval("999999999999999999999999h", &v) != 0 &&
+          strstr(gs_error(), "too large") != NULL, "overflow message: %s", gs_error());
+    CHECK(keep_alive_parse_interval("10ms", &v) != 0 &&
+          strstr(gs_error(), "unexpected characters") != NULL, "malformed message: %s", gs_error());
+
+    CHECK(keep_alive_validate_command("uptime") == 0, "valid command");
+    CHECK(keep_alive_validate_command("") != 0, "empty command rejected");
+    CHECK(keep_alive_validate_command(NULL) != 0, "null command rejected");
+    CHECK(keep_alive_validate_command("   ") != 0, "whitespace command rejected");
+    CHECK(keep_alive_validate_command("echo hi\nrm -rf /") != 0, "control char rejected");
+    char huge[GS_KA_MAX_COMMAND + 2];
+    memset(huge, 'a', sizeof(huge) - 1);
+    huge[sizeof(huge) - 1] = '\0';
+    CHECK(keep_alive_validate_command(huge) != 0, "oversized command rejected");
+}
+
+/* ---------- native keep-alive: configuration ---------- */
+static void write_config(const char *text)
+{
+    char *path = auth_config_path();
+    CHECK(path != NULL, "config path");
+    if (path) {
+        char *dir = gs_dirname(path);
+        CHECK(gs_ensure_dir(dir, 0700) == 0, "create config dir: %s", gs_error());
+        free(dir);
+        CHECK(gs_write_file_private(path, text, 0600) == 0, "write config fixture: %s", gs_error());
+        free(path);
+    }
+}
+
+static void test_keep_alive_config(void)
+{
+    char dir[] = "/tmp/gshell-c-keepalive-XXXXXX";
+    char *tmp = mkdtemp(dir);
+    CHECK(tmp != NULL, "mkdtemp keepalive config");
+    if (!tmp) return;
+    char old_xdg[512] = "";
+    if (getenv("XDG_CONFIG_HOME")) snprintf(old_xdg, sizeof(old_xdg), "%s", getenv("XDG_CONFIG_HOME"));
+    setenv("XDG_CONFIG_HOME", tmp, 1);
+    unsetenv("GSHELL_PROJECT");
+
+    /* Missing keep_alive object. */
+    write_config("{}");
+    AppConfig c;
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0, "load empty config: %s", gs_error());
+    CHECK(c.project[0] == '\0' && !c.keep_alive.enabled && c.keep_alive.valid,
+          "empty config defaults");
+    CHECK(strcmp(c.keep_alive.command, "uptime") == 0 &&
+          strcmp(c.keep_alive.interval_text, "10m") == 0 && c.keep_alive.interval == 600,
+          "default keep-alive settings");
+    app_config_free(&c);
+
+    /* Individual missing properties fall back to defaults. */
+    write_config("{\"keep_alive\":{\"command\":\"date\"}}");
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0, "load partial config");
+    CHECK(!c.keep_alive.enabled && strcmp(c.keep_alive.command, "date") == 0 &&
+          strcmp(c.keep_alive.interval_text, "10m") == 0 && c.keep_alive.valid,
+          "partial keep-alive object");
+    app_config_free(&c);
+
+    /* Disabled configuration. */
+    write_config("{\"keep_alive\":{\"enabled\":false,\"command\":\"uptime\",\"interval\":\"1h\"}}");
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0 && !c.keep_alive.enabled &&
+          c.keep_alive.interval == 3600 && c.keep_alive.valid, "disabled config");
+    KeepAliveSettings resolved;
+    CHECK(keep_alive_resolve(&c.keep_alive, 0, 0, &resolved) == 0 && !resolved.enabled,
+          "disabled config is not activated");
+    keep_alive_settings_free(&resolved);
+    app_config_free(&c);
+
+    /* Enabled configuration. */
+    write_config("{\"keep_alive\":{\"enabled\":true,\"command\":\"uptime\",\"interval\":\"10m\"}}");
+    KeepAliveSettings loaded;
+    CHECK(config_load_keep_alive(&loaded) == 0, "load enabled config: %s", gs_error());
+    CHECK(loaded.enabled && loaded.interval == 600 && loaded.valid &&
+          strcmp(loaded.command, "uptime") == 0, "enabled config values");
+    keep_alive_settings_free(&loaded);
+
+    /* Invalid interval is rejected but does not break the rest of the config. */
+    write_config("{\"project\":\"my-project\",\"keep_alive\":{\"enabled\":true,"
+                 "\"command\":\"uptime\",\"interval\":\"10x\"}}");
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0 && strcmp(c.project, "my-project") == 0 && !c.keep_alive.valid,
+          "invalid interval recorded, project preserved");
+    CHECK(config_load_keep_alive(&loaded) != 0 && strstr(gs_error(), "invalid interval") != NULL,
+          "invalid interval rejected: %s", gs_error());
+    app_config_free(&c);
+
+    /* A disabled section with a bad interval must not break a normal session. */
+    write_config("{\"keep_alive\":{\"enabled\":false,\"command\":\"uptime\",\"interval\":\"bad\"}}");
+    CHECK(config_load_keep_alive(&loaded) == 0 && !loaded.enabled && !loaded.valid,
+          "disabled invalid section is tolerated");
+    CHECK(keep_alive_resolve(&loaded, 0, 0, &resolved) == 0 && !resolved.enabled,
+          "disabled invalid section stays disabled");
+    keep_alive_settings_free(&resolved);
+    keep_alive_settings_free(&loaded);
+
+    /* An invalid stored interval still allows a CLI override, and the stored
+     * command survives even though the loaded settings are marked invalid. */
+    write_config("{\"keep_alive\":{\"enabled\":true,\"command\":\"date\",\"interval\":\"10x\"}}");
+    CHECK(config_load_keep_alive(&loaded) != 0, "invalid interval still rejected by strict load");
+    keep_alive_settings_free(&loaded);
+    CHECK(config_load_keep_alive_unvalidated(&loaded) == 0 && !loaded.valid &&
+          strcmp(loaded.command, "date") == 0, "unvalidated load preserves command");
+    CHECK(keep_alive_resolve(&loaded, 1, 42, &resolved) == 0 && resolved.enabled &&
+          resolved.interval == 42 && resolved.valid && strcmp(resolved.command, "date") == 0,
+          "CLI override reuses configured command despite invalid interval");
+    keep_alive_settings_free(&resolved);
+    keep_alive_settings_free(&loaded);
+
+    /* CLI overrides the interval, keeps the command, and does not persist. */
+    write_config("{\"project\":\"my-project\",\"keep_alive\":{\"enabled\":false,"
+                 "\"command\":\"date\",\"interval\":\"1h\"}}");
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0, "load override fixture");
+    CHECK(keep_alive_resolve(&c.keep_alive, 1, 42, &resolved) == 0, "resolve CLI override");
+    CHECK(resolved.enabled && resolved.interval == 42 && resolved.valid &&
+          strcmp(resolved.command, "date") == 0, "CLI interval overrides config interval");
+    CHECK(!c.keep_alive.enabled && c.keep_alive.interval == 3600,
+          "CLI override does not mutate the configured settings");
+    app_config_save(&c); /* same settings: file must still hold the stored interval */
+    {
+        char *path = auth_config_path();
+        FILE *f = fopen(path, "rb");
+        char body[2048] = "";
+        if (f) { size_t n = fread(body, 1, sizeof(body) - 1, f); body[n] = '\0'; fclose(f); }
+        CHECK(strstr(body, "\"interval\": \"1h\"") != NULL && strstr(body, "\"enabled\": false") != NULL,
+              "CLI override was not persisted: %s", body);
+        free(path);
+    }
+    keep_alive_settings_free(&resolved);
+    app_config_free(&c);
+
+    /* Saving must preserve unrelated fields, including numeric literals. */
+    write_config("{\"project\":\"my-project\",\"future\":{\"count\":7,\"tags\":[\"a\",\"b\"]},"
+                 "\"keep_alive\":{\"enabled\":true,\"command\":\"uptime\",\"interval\":\"1h\"}}");
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0, "load preservation fixture");
+    CHECK(app_config_save(&c) == 0, "save preservation fixture: %s", gs_error());
+    {
+        char *path = auth_config_path();
+        FILE *f = fopen(path, "rb");
+        char body[2048] = "";
+        if (f) { size_t n = fread(body, 1, sizeof(body) - 1, f); body[n] = '\0'; fclose(f); }
+        Json *j = json_parse_string(body);
+        CHECK(j != NULL, "saved config is valid JSON: %s", body);
+        if (j) {
+            Json *future = json_get(j, "future");
+            CHECK(strcmp(json_get_str(j, "project", ""), "my-project") == 0, "project preserved");
+            CHECK(json_get(future, "count") && strcmp(json_get(future, "count")->num_raw, "7") == 0,
+                  "numeric literal preserved");
+            CHECK(json_size(json_get(future, "tags")) == 2, "unknown array preserved");
+            Json *ka = json_get(j, "keep_alive");
+            CHECK(json_get_bool(ka, "enabled", 0) == 1 &&
+                  strcmp(json_get_str(ka, "command", ""), "uptime") == 0 &&
+                  strcmp(json_get_str(ka, "interval", ""), "1h") == 0,
+                  "keep-alive fields saved");
+            json_free(j);
+        }
+        free(path);
+    }
+    app_config_free(&c);
+
+    /* CLI settings survive a later `config set project`. */
+    char *set_argv[] = { (char *)"./gshell", "config", "set", "keep_alive.interval", "5m", NULL };
+    char *out = NULL;
+    CHECK(capture_output(set_argv, &out) == 0, "config set keep_alive.interval: %s", out ? out : "");
+    free(out);
+    char *set_project[] = { (char *)"./gshell", "config", "set", "project", "my-project", NULL };
+    CHECK(capture_output(set_project, &out) == 0, "config set project");
+    free(out);
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0 && strcmp(c.project, "my-project") == 0 &&
+          strcmp(c.keep_alive.interval_text, "5m") == 0 && c.keep_alive.interval == 300,
+          "project set preserves keep-alive settings");
+    app_config_free(&c);
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    CHECK(system(cmd) == 0, "cleanup keepalive config");
+    if (old_xdg[0]) setenv("XDG_CONFIG_HOME", old_xdg, 1);
+    else unsetenv("XDG_CONFIG_HOME");
+}
+
+/* ---------- native keep-alive: scheduler (mock transport) ---------- */
+typedef struct {
+    long long now;
+    int channel;
+    int open_count, exec_count, free_count, log_count;
+    int fail_open, fail_exec;
+    int eof;
+    int exit_status;
+    int exit_status_calls;
+    int stream_data[2];  /* pending positive reads per stream */
+    int read_calls[2];
+    char last_cmd[128];
+    char last_log[256];
+} KaMock;
+
+static void *ka_mock_open(void *ctx)
+{
+    KaMock *m = ctx;
+    m->open_count++;
+    return m->fail_open ? NULL : &m->channel;
+}
+
+static int ka_mock_exec(void *ctx, void *ch, const char *command)
+{
+    KaMock *m = ctx;
+    (void)ch;
+    m->exec_count++;
+    snprintf(m->last_cmd, sizeof(m->last_cmd), "%s", command);
+    m->eof = 0;
+    return m->fail_exec ? -1 : 0;
+}
+
+static long ka_mock_read(void *ctx, void *ch, int stream, char *buf, size_t len)
+{
+    KaMock *m = ctx;
+    (void)ch; (void)buf; (void)len;
+    if (stream < 0 || stream > 1) return -1;
+    m->read_calls[stream]++;
+    if (m->stream_data[stream] > 0) {
+        m->stream_data[stream]--;
+        return (long)(len > 8 ? 8 : len); /* synthetic output */
+    }
+    return m->eof ? -1 : -2; /* no data: would block */
+}
+
+static int ka_mock_eof(void *ctx, void *ch)
+{
+    KaMock *m = ctx;
+    (void)ch;
+    return m->eof;
+}
+
+static int ka_mock_exit_status(void *ctx, void *ch)
+{
+    KaMock *m = ctx;
+    (void)ch;
+    m->exit_status_calls++;
+    return m->exit_status;
+}
+
+static void ka_mock_free(void *ctx, void *ch)
+{
+    KaMock *m = ctx;
+    (void)ch;
+    m->free_count++;
+}
+
+static long long ka_mock_now(void *ctx)
+{
+    return ((KaMock *)ctx)->now;
+}
+
+static void ka_mock_log(void *ctx, const char *msg)
+{
+    KaMock *m = ctx;
+    m->log_count++;
+    snprintf(m->last_log, sizeof(m->last_log), "%s", msg);
+}
+
+static KeepAliveIO ka_mock_io(KaMock *m)
+{
+    KeepAliveIO io;
+    memset(&io, 0, sizeof(io));
+    io.ctx = m;
+    io.channel_open = ka_mock_open;
+    io.channel_exec = ka_mock_exec;
+    io.channel_read = ka_mock_read;
+    io.channel_eof = ka_mock_eof;
+    io.channel_exit_status = ka_mock_exit_status;
+    io.channel_free = ka_mock_free;
+    io.now_ms = ka_mock_now;
+    io.log = ka_mock_log;
+    return io;
+}
+
+static void test_keep_alive_scheduler(void)
+{
+    /* No immediate execution; no overlap; reschedule after completion. */
+    KaMock m;
+    memset(&m, 0, sizeof(m));
+    m.now = 1000;
+    m.exit_status = 0;
+    KeepAliveIO io = ka_mock_io(&m);
+    KeepAlive *ka = keep_alive_new("uptime", 10, &io, 0);
+    CHECK(ka != NULL, "create scheduler");
+    if (!ka) return;
+    CHECK(strcmp(keep_alive_command(ka), "uptime") == 0 && keep_alive_interval(ka) == 10,
+          "scheduler settings");
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 0 && !keep_alive_running(ka), "no immediate execution");
+    m.now = 10999;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 0, "waits for the interval");
+    m.now = 11000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 1 && keep_alive_running(ka) &&
+          strcmp(m.last_cmd, "uptime") == 0, "command executed remotely once");
+    for (int i = 0; i < 20; i++) { m.now += 100; keep_alive_poll(ka); }
+    CHECK(m.exec_count == 1, "no overlapping executions while one is in flight");
+    CHECK(m.log_count == 0, "silent by default");
+    m.eof = 1;
+    keep_alive_poll(ka);
+    CHECK(!keep_alive_running(ka) && m.free_count == 1, "completed channel released");
+    m.now += 10000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 2, "executes again after the interval");
+    m.eof = 1;
+    m.exit_status = 7;
+    keep_alive_poll(ka);
+    CHECK(!keep_alive_running(ka) && m.free_count == 2, "failed command handled safely");
+    m.now += 10000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 3, "failure does not stop future executions");
+    keep_alive_poll(ka);
+    CHECK(keep_alive_running(ka), "in-flight before stop");
+    keep_alive_stop(ka);
+    CHECK(!keep_alive_running(ka) && m.free_count == 3, "stop cancels the in-flight command");
+    m.now = 100000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 3, "stopped scheduler does not run again");
+    keep_alive_free(ka);
+    CHECK(m.free_count == 3, "free does not double-release the channel");
+
+    /* Temporary open/exec failures are retried on the next interval. */
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    m.now = 5000;
+    m.fail_open = 1;
+    ka = keep_alive_new("uptime", 1, &io, 0);
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 0 && !keep_alive_running(ka), "open failure is non-fatal");
+    m.fail_open = 0;
+    m.now = 6000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 1 && keep_alive_running(ka), "retry after open failure");
+    keep_alive_free(ka);
+
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    m.now = 0;
+    m.fail_exec = 1;
+    ka = keep_alive_new("uptime", 1, &io, 0);
+    m.now = 1000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 1 && m.free_count == 1 && !keep_alive_running(ka),
+          "exec failure releases the channel");
+    m.fail_exec = 0;
+    m.now = 3000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 2, "retry after exec failure");
+    keep_alive_free(ka);
+
+    /* A stuck command times out instead of blocking the session forever. */
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    m.now = 0;
+    ka = keep_alive_new("uptime", 1, &io, 0);
+    m.now = 1000;
+    keep_alive_poll(ka);
+    m.now = 32000;
+    keep_alive_poll(ka);
+    CHECK(!keep_alive_running(ka) && m.free_count == 1 && m.exec_count == 1,
+          "in-flight command times out and is released");
+    /* A timeout must not trigger an immediate catch-up execution. */
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 1, "no catch-up execution after timeout");
+    m.now = 42000;
+    keep_alive_poll(ka);
+    CHECK(m.exec_count == 2, "normal scheduling resumes after timeout");
+    keep_alive_free(ka);
+
+    /* Each poll does bounded work even when a command floods both streams. */
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    m.now = 0;
+    m.stream_data[0] = 1000;
+    m.stream_data[1] = 1000;
+    ka = keep_alive_new("uptime", 1, &io, 0);
+    m.now = 1000;
+    keep_alive_poll(ka); /* starts the command */
+    m.read_calls[0] = m.read_calls[1] = 0;
+    keep_alive_poll(ka); /* one bounded drain step */
+    CHECK(m.read_calls[0] <= 32 && m.read_calls[1] <= 32 &&
+          m.read_calls[0] + m.read_calls[1] <= 64,
+          "one poll drains at most %d rounds per stream (got %d/%d)",
+          32, m.read_calls[0], m.read_calls[1]);
+    CHECK(keep_alive_running(ka), "flooding output does not finish the command early");
+    keep_alive_free(ka);
+
+    /* Completion logs are emitted only in verbose mode and report status. */
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    m.now = 0;
+    m.exit_status = 3;
+    ka = keep_alive_new("uptime", 1, &io, 1);
+    m.now = 1000;
+    keep_alive_poll(ka);
+    m.eof = 1;
+    keep_alive_poll(ka);
+    CHECK(m.exit_status_calls == 1 && m.log_count == 2 &&
+          strstr(m.last_log, "status 3") != NULL,
+          "verbose completion log reports exit status: %s", m.last_log);
+    keep_alive_free(ka);
+
+    /* Invalid arguments and extreme intervals are rejected or saturated. */
+    CHECK(keep_alive_new(NULL, 1, &io, 0) == NULL, "null command rejected by scheduler");
+    CHECK(keep_alive_new("uptime", 0, &io, 0) == NULL, "zero interval rejected by scheduler");
+    CHECK(keep_alive_new("uptime", 1, NULL, 0) == NULL, "null transport rejected");
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    ka = keep_alive_new("uptime", LLONG_MAX, &io, 0);
+    CHECK(ka != NULL && keep_alive_interval(ka) == LLONG_MAX / 1000,
+          "extreme interval saturates without overflow");
+    keep_alive_free(ka);
+
+    /* Optional verbose diagnostics use the log callback, silently by default. */
+    memset(&m, 0, sizeof(m));
+    io = ka_mock_io(&m);
+    m.now = 0;
+    ka = keep_alive_new("uptime", 1, &io, 1);
+    m.now = 1000;
+    keep_alive_poll(ka);
+    CHECK(m.log_count == 1 && strstr(m.last_log, "keep-alive:") == m.last_log,
+          "verbose diagnostic: %s", m.last_log);
+    keep_alive_free(ka);
+}
+
+/* ---------- native keep-alive: CLI behaviour ---------- */
+static void test_keep_alive_cli(void)
+{
+    char *out = NULL;
+    char *help_long[] = { (char *)"./gshell", "--keep-alive", "10m", "--help", NULL };
+    CHECK(capture_output(help_long, &out) == 0 && strstr(out, "keep the session alive") != NULL,
+          "--keep-alive accepts an interval: %s", out ? out : "");
+    free(out);
+    char *help_short[] = { (char *)"./gshell", "-k", "30", "--help", NULL };
+    CHECK(capture_output(help_short, &out) == 0 && strstr(out, "keep the session alive") != NULL,
+          "-k accepts an interval: %s", out ? out : "");
+    free(out);
+    char *help_eq[] = { (char *)"./gshell", "--keep-alive=1h", "--help", NULL };
+    CHECK(capture_output(help_eq, &out) == 0, "--keep-alive=1h: %s", out ? out : "");
+    free(out);
+
+    char *bad[] = { (char *)"./gshell", "-k", "bogus", NULL };
+    CHECK(capture_output(bad, &out) == 1 && strstr(out, "invalid interval") != NULL,
+          "invalid CLI interval: %s", out ? out : "");
+    free(out);
+    char *missing[] = { (char *)"./gshell", "-k", NULL };
+    CHECK(capture_output(missing, &out) == 1 && strstr(out, "flag needs an argument: -k") != NULL,
+          "missing CLI interval: %s", out ? out : "");
+    free(out);
+    char *zero[] = { (char *)"./gshell", "--keep-alive", "0", NULL };
+    CHECK(capture_output(zero, &out) == 1 && strstr(out, "greater than zero") != NULL,
+          "zero CLI interval: %s", out ? out : "");
+    free(out);
+    char *complete[] = { (char *)"./gshell", "__complete", "--keep", NULL };
+    CHECK(capture_output(complete, &out) == 0 && strstr(out, "--keep-alive") != NULL,
+          "completion includes --keep-alive: %s", out ? out : "");
+    free(out);
+}
+
 int main(void)
 {
     setenv("NO_COLOR", "1", 1);
@@ -1297,6 +1797,10 @@ int main(void)
     test_http_retry_state();
     test_result_and_ui();
     test_cli_output();
+    test_keep_alive_interval();
+    test_keep_alive_config();
+    test_keep_alive_scheduler();
+    test_keep_alive_cli();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

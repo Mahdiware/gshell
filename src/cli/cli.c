@@ -3,6 +3,7 @@
 #include "account_select.h"
 
 #include "../auth/accounts.h"
+#include "../session/keep_alive.h"
 #include "../terminal/selector.h"
 
 #include <ctype.h>
@@ -39,6 +40,9 @@ typedef struct {
     int dash_dash;      /* a "--" ended flag/command parsing */
     char *project;
     char *account;      /* -a / --account: email or prefix */
+    char *keep_alive_value; /* -k / --keep-alive interval text */
+    long long keep_alive_seconds;
+    int keep_alive_set;
     char **pos;
     size_t npos;
     size_t cap;
@@ -69,6 +73,7 @@ static int flag_no_opt_defval(CmdId cmd, const char *name)
     if (!name) return 0;
     if (strcmp(name, "verbose") == 0 || strcmp(name, "no-color") == 0) return 1;
     if (strcmp(name, "project") == 0 || strcmp(name, "account") == 0 || strcmp(name, "a") == 0) return 0;
+    if (strcmp(name, "keep-alive") == 0 || strcmp(name, "k") == 0) return 0;
     if (cmd == CMD_CP &&
         (strcmp(name, "recursive") == 0 || strcmp(name, "r") == 0 ||
          strcmp(name, "expand") == 0 || strcmp(name, "e") == 0 ||
@@ -265,6 +270,11 @@ static int parse(int argc, char **argv, CmdId cmd, Parsed *p)
             } else if (strcmp(name, "account") == 0 || strcmp(name, "a") == 0) {
                 if (eq) p->account = eq + 1;
                 else if (need_value(argc, argv, &i, "--account", &p->account) != 0) return -1;
+            } else if (strcmp(name, "keep-alive") == 0) {
+                if (eq) p->keep_alive_value = eq + 1;
+                else if (need_value(argc, argv, &i, "--keep-alive", &p->keep_alive_value) != 0) return -1;
+                if (keep_alive_parse_interval(p->keep_alive_value, &p->keep_alive_seconds) != 0) return -1;
+                p->keep_alive_set = 1;
             } else if (strcmp(name, "no-descriptions") == 0) {
                 if (set_bool(&p->no_descriptions, val, "--no-descriptions") != 0) return -1;
             } else if (cmd == CMD_CP && strcmp(name, "recursive") == 0) {
@@ -299,6 +309,14 @@ static int parse(int argc, char **argv, CmdId cmd, Parsed *p)
                     else if (c[1]) p->account = (char *)c + 1; /* -adeveloper */
                     else if (need_value(argc, argv, &i, "-a", &p->account) != 0) return -1;
                     break;
+                } else if (sh == 'k') {
+                    /* -k 10m, -k=10m and -k10m are all accepted. */
+                    if (val) p->keep_alive_value = (char *)val;
+                    else if (c[1]) p->keep_alive_value = (char *)c + 1;
+                    else if (need_value(argc, argv, &i, "-k", &p->keep_alive_value) != 0) return -1;
+                    if (keep_alive_parse_interval(p->keep_alive_value, &p->keep_alive_seconds) != 0) return -1;
+                    p->keep_alive_set = 1;
+                    break;
                 } else if (cmd == CMD_CP && (sh == 'r' || sh == 'e' || sh == 'n')) {
                     const char *display = sh == 'r' ? "-r, --recursive" :
                                           sh == 'e' ? "-e, --expand" : "-n, --dry-run";
@@ -323,6 +341,8 @@ static void init_context(Parsed *p)
     cli_ctx.verbose = p->verbose;
     cli_ctx.no_color = p->no_color;
     cli_ctx.project = p->project ? gs_strdup(p->project) : gs_strdup("");
+    cli_ctx.keep_alive_cli = p->keep_alive_set;
+    cli_ctx.keep_alive_cli_interval = p->keep_alive_seconds;
     ui_init(&cli_ctx.ui, p->verbose, p->no_color);
     gs_retry_state_init(&cli_ctx.retry, NULL);
 }

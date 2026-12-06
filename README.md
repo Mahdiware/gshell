@@ -14,6 +14,8 @@ runtime is required.
 - Interactive Google sign-in with PKCE and one token file per account.
 - Multi-account selection with a typed, case-insensitive filter.
 - Interactive Cloud Shell session with a raw terminal and window resizing.
+- Native keep-alive that periodically executes a remote command on the *same*
+  SSH connection, silently and without threads.
 - One-shot remote commands with `gshell run`.
 - Uploads and downloads with `gshell cp`, including recursive, sync, expand
   and dry-run modes.
@@ -178,6 +180,7 @@ Global flags:
 | Flag | Purpose |
 |---|---|
 | `-a`, `--account <email-or-prefix>` | Choose the Google account |
+| `-k`, `--keep-alive <interval>` | Run the configured remote command periodically during an interactive session |
 | `--project <project-id>` | Use a Cloud Shell project for this run |
 | `--verbose` | Show detailed transfer progress |
 | `--no-color` | Disable colored status output |
@@ -191,6 +194,76 @@ Global flags:
 Opens an interactive SSH session in Cloud Shell. Terminal input is put in raw
 mode while the session is active and restored on exit. The remote window size
 follows local terminal resizes.
+
+### Keeping the session alive
+
+An idle terminal can eventually be disconnected. GShell can periodically run a
+small command on the connected Cloud Shell machine to keep the SSH session
+active:
+
+```sh
+gshell --keep-alive 10m        # long form
+gshell -k 10m                  # short form, identical behaviour
+gshell -k 30                   # no suffix means seconds
+gshell -k 1h                   # hours
+```
+
+Both flags take a positive integer followed by an optional unit:
+
+| Suffix | Meaning | Example | Seconds |
+|---|---|---|---|
+| (none) or `s` | seconds | `10`, `10s` | 10 |
+| `m` | minutes | `5m` | 300 |
+| `h` | hours | `2h` | 7200 |
+
+Zero, negative values, empty values, decimal fractions, unsupported units such
+as `10d`, and integer overflow are rejected before a connection is made.
+
+The first execution happens one full interval after the session is ready, not
+immediately. The command runs on a new channel of the **existing authenticated
+SSH session**; GShell does not open a second SSH connection, does not use a
+background thread, and never shares the libssh2 session across threads. Command
+output is discarded, executions never overlap, and a slow or failing command
+cannot block terminal input. Failures are retried at the next interval and are
+only reported with `--verbose`.
+
+Configuration is stored in the same `config.json` as the project setting:
+
+```json
+{
+  "project": "my-project",
+  "keep_alive": {
+    "enabled": false,
+    "command": "uptime",
+    "interval": "10m"
+  }
+}
+```
+
+- `enabled`: activate keep-alive automatically on normal startup.
+- `command`: remote command to execute periodically (default `uptime`).
+- `interval`: default interval (default `10m`).
+
+These can be changed without editing the file by hand:
+
+```sh
+gshell config set keep_alive.enabled true
+gshell config set keep_alive.command uptime
+gshell config set keep_alive.interval 10m
+```
+
+Precedence: with no flag and no configuration activation, keep-alive is off;
+`"enabled": true` activates it using the configured command and interval; a CLI
+interval enables it for that run and overrides the configured interval while
+still using the configured command. CLI overrides are never written back to
+`config.json`. Missing `keep_alive` fields fall back to the defaults above.
+For safety, the command must be non-empty, at most 4096 characters and free of
+control characters; it is passed verbatim to the remote shell, so do not place
+untrusted text in it.
+
+**Keep-alive maintains SSH session activity only.** It cannot guarantee that
+Google Cloud Shell will preserve a VM against Google's own inactivity or
+lifecycle policies, and it is not a substitute for a paid always-on instance.
 
 ### `gshell run <command...>`
 
@@ -231,12 +304,15 @@ open an SSH session.
 Prints an `sshfs` command that mounts the Cloud Shell home directory at the
 given local path. GShell does not run the command itself.
 
-### `gshell config set project <project-id>` / `gshell config show`
+### `gshell config set <setting> <value>` / `gshell config show`
 
-Saves a project ID or prints the value saved in `config.json`. `config show`
-does not show `--project` or `GSHELL_PROJECT`. Project IDs must be 6-30
+Saves a setting or prints the values in `config.json`. Supported settings are
+`project`, `keep_alive.enabled`, `keep_alive.command` and
+`keep_alive.interval`. `config show` does not show `--project`,
+`GSHELL_PROJECT` or a CLI keep-alive override. Project IDs must be 6-30
 characters, start with a lowercase letter, end with a letter or digit, and
-contain only lowercase letters, digits and hyphens.
+contain only lowercase letters, digits and hyphens. Rewriting the file preserves
+any fields GShell does not own.
 
 ### `gshell completion <shell>`
 
@@ -343,7 +419,7 @@ Files GShell writes:
 |---|---|---|
 | `accounts/accounts.json` | `0600` | Registered emails and default account |
 | `accounts/<encoded-email>.json` | `0600` | One OAuth token per account |
-| `config.json` | `0600` | Saved project |
+| `config.json` | `0600` | Saved project and keep-alive settings |
 | `id_rsa` | `0600` | SSH private key |
 | `id_rsa.pub` | `0644` (subject to umask) | SSH public key |
 
@@ -362,7 +438,11 @@ make test
 This runs the C unit tests in `tests/test_runner.c` and the PTY selector tests
 in `tests/test_selector_pty.py`. The tests use temporary configuration
 directories, fake tokens and a loopback mock HTTP server; they do not need or
-modify real credentials.
+modify real credentials. Keep-alive is covered without a Google Cloud Shell
+connection: interval parsing (units, zero, malformed input, overflow), config
+defaults/validation/preservation/CLI precedence, and scheduler lifecycle
+(success, failure, timeout, shutdown and no overlapping executions) all use a
+mock transport.
 
 The C suite covers retry classification and backoff (including simulated SSL
 handshake failures, DNS failures, connection resets, HTTP 429/500/503, retry

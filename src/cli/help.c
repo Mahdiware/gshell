@@ -25,6 +25,9 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
     fputs("Usage:\n  gshell [flags]\n  gshell [command]\n\n", out);
     fputs("Examples:\n"
           "  gshell                          # choose an account and open a session\n"
+          "  gshell -k 10m                   # keep the session alive every 10 minutes\n"
+          "  gshell --keep-alive 30          # keep the session alive every 30 seconds\n"
+          "  gshell -k 1h                    # keep the session alive every hour\n"
           "  gshell mahdiware                # connect using an account prefix\n"
           "  gshell run \"git status\"         # run a command in Cloud Shell\n"
           "  gshell status                   # show environment details\n"
@@ -33,11 +36,16 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
     fputs("\nFlags:\n", out);
     if (help_flag) fputs("  -h, --help             help for gshell\n", out);
     fputs("  -a, --account string   Google account email or prefix to use\n"
+          "  -k, --keep-alive duration  Run the configured remote command repeatedly at this interval\n"
           "      --no-color         Disable colored output\n"
           "      --project string   Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)\n"
           "      --verbose          Show detailed output\n", out);
     if (version_flag) fputs("  -v, --version          version for gshell\n\n", out);
     else fputs("\n", out);
+    fputs("Intervals are a positive number with an optional unit: s (seconds, the\n"
+          "default), m (minutes) or h (hours), e.g. 30, 30s, 10m, 1h.\n"
+          "Keep-alive runs silently on the existing SSH connection; it maintains SSH\n"
+          "activity but cannot prevent Google from reclaiming an idle Cloud Shell VM.\n\n", out);
     fputs("Use \"gshell [command] --help\" for more information about a command.\n", out);
 }
 
@@ -125,7 +133,7 @@ void print_config_help(void)
     fputs("Manage gshell configuration\n\n", stdout);
     fputs("Usage:\n  gshell config [command]\n\n", stdout);
     fputs("Available Commands:\n"
-          "  set         Set the project to use in Cloud Shell\n"
+          "  set         Set the project or keep-alive settings in Cloud Shell\n"
           "  show        Show gshell configuration\n\n", stdout);
     fputs("Flags:\n  -h, --help   help for config\n\n", stdout);
     fputs(global_flags, stdout);
@@ -134,8 +142,16 @@ void print_config_help(void)
 
 void print_config_set_help(void)
 {
-    fputs("Set the project to use in Cloud Shell\n\n", stdout);
-    fputs("Usage:\n  gshell config set project <project-id> [flags]\n\n", stdout);
+    fputs("Set a value in config.json. Supported settings:\n\n"
+          "  project                 Cloud Shell project ID\n"
+          "  keep_alive.enabled      true or false (automatic keep-alive on startup)\n"
+          "  keep_alive.command      remote command to execute (default: uptime)\n"
+          "  keep_alive.interval     positive number with s/m/h suffix (default: 10m)\n\n", stdout);
+    fputs("Usage:\n"
+          "  gshell config set project <project-id> [flags]\n"
+          "  gshell config set keep_alive.enabled true [flags]\n"
+          "  gshell config set keep_alive.command uptime [flags]\n"
+          "  gshell config set keep_alive.interval 10m [flags]\n\n", stdout);
     fputs("Flags:\n  -h, --help   help for set\n\n", stdout);
     fputs(global_flags, stdout);
 }

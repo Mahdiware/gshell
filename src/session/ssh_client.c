@@ -39,6 +39,59 @@ static int wait_socket(SSHClient *c)
     return wait_socket_fd((int)c->sock);
 }
 
+/* A monotonic clock and a single deadline shared by the non-blocking channel
+ * open + exec stages.  Every wait is still a short socket poll, so the pump
+ * loop keeps serving terminal input; the deadline only stops an endless
+ * EAGAIN retry sequence.  The attempt cap is a fallback for the unlikely case
+ * clock_gettime(CLOCK_MONOTONIC) fails: 3000 short waits is well above the
+ * 300 waits a healthy 30 s / 100 ms budget needs. */
+#define SSH_ESTABLISH_MAX_ATTEMPTS 3000
+
+typedef struct {
+    long long start_ms;
+    unsigned attempts;
+} EstablishBudget;
+
+static long long ssh_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void budget_start(EstablishBudget *b)
+{
+    b->start_ms = ssh_now_ms();
+    b->attempts = 0;
+}
+
+static int budget_expired(EstablishBudget *b)
+{
+    if (++b->attempts > SSH_ESTABLISH_MAX_ATTEMPTS) return 1;
+    long long now = ssh_now_ms();
+    /* Treat a backwards or unavailable clock as "no time elapsed" and let
+     * the attempt cap provide the bound instead. */
+    if (now <= b->start_ms) return 0;
+    return now - b->start_ms >= GS_KA_STAGE_TIMEOUT_MS;
+}
+
+/* libssh2_channel_free() may itself return EAGAIN in non-blocking mode, in
+ * which case the channel is still allocated.  Retry it with the same short
+ * waits under a bounded deadline.  This only closes the channel; the
+ * authenticated SSH session and socket stay intact. */
+static void channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch)
+{
+    if (!c || !ch) return;
+    EstablishBudget b;
+    budget_start(&b);
+    for (;;) {
+        int rc = libssh2_channel_free(ch);
+        if (rc == 0 || rc != LIBSSH2_ERROR_EAGAIN) return;
+        if (budget_expired(&b)) return;   /* best effort; never spin forever */
+        wait_socket(c);
+    }
+}
+
 static int connect_timeout(const char *host, int port, int timeout_ms)
 {
     struct addrinfo hints, *res = NULL;
@@ -141,25 +194,49 @@ void ssh_close(SSHClient *c)
     c->sock = 0;
 }
 
+static LIBSSH2_CHANNEL *new_channel_budget(SSHClient *c, EstablishBudget *b)
+{
+    for (;;) {
+        LIBSSH2_CHANNEL *ch = libssh2_channel_open_session(c->session);
+        if (ch) return ch;
+        if (libssh2_session_last_errno(c->session) != LIBSSH2_ERROR_EAGAIN) return NULL;
+        if (budget_expired(b)) {
+            gs_error_set("timed out opening SSH channel after %llds",
+                         GS_KA_STAGE_TIMEOUT_MS / 1000);
+            return NULL;
+        }
+        wait_socket(c);
+    }
+}
+
 LIBSSH2_CHANNEL *ssh_new_channel(SSHClient *c)
 {
-    LIBSSH2_CHANNEL *ch;
-    do {
-        ch = libssh2_channel_open_session(c->session);
-        if (!ch && libssh2_session_last_error(c->session, NULL, NULL, 0) == LIBSSH2_ERROR_EAGAIN)
-            wait_socket(c);
-    } while (!ch && libssh2_session_last_error(c->session, NULL, NULL, 0) == LIBSSH2_ERROR_EAGAIN);
-    return ch;
+    EstablishBudget b;
+    budget_start(&b);
+    return new_channel_budget(c, &b);
+}
+
+static int request_exec_budget(SSHClient *c, LIBSSH2_CHANNEL *ch,
+                               const char *command, EstablishBudget *b)
+{
+    for (;;) {
+        int rc = libssh2_channel_exec(ch, command);
+        if (rc == 0) return 0;
+        if (rc != LIBSSH2_ERROR_EAGAIN) return rc;
+        if (budget_expired(b)) {
+            gs_error_set("timed out executing remote command after %llds",
+                         GS_KA_STAGE_TIMEOUT_MS / 1000);
+            return LIBSSH2_ERROR_TIMEOUT;
+        }
+        wait_socket(c);
+    }
 }
 
 static int request_exec(SSHClient *c, LIBSSH2_CHANNEL *ch, const char *command)
 {
-    int rc;
-    do {
-        rc = libssh2_channel_exec(ch, command);
-        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket(c);
-    } while (rc == LIBSSH2_ERROR_EAGAIN);
-    return rc;
+    EstablishBudget b;
+    budget_start(&b);
+    return request_exec_budget(c, ch, command, &b);
 }
 
 static int request_shell(SSHClient *c, LIBSSH2_CHANNEL *ch)
@@ -202,8 +279,10 @@ static int request_pty(SSHClient *c, LIBSSH2_CHANNEL *ch, const char *term, int 
     return rc;
 }
 
-/* Copy data between local stdin/stdout/stderr and the SSH channel. */
-static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive)
+/* Copy data between local stdin/stdout/stderr and the SSH channel.  When a
+ * keep-alive scheduler is active it is advanced from this same loop, so the
+ * non-thread-safe libssh2 session is only ever touched by one thread. */
+static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *ka)
 {
     LIBSSH2_SESSION *s = c->session;
     int sock = (int)c->sock;
@@ -223,8 +302,12 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive)
         if (n < 0) {
             if (errno == EINTR) continue;
             gs_error_set("I/O error: %s", strerror(errno));
+            keep_alive_stop(ka);
             return -1;
         }
+        /* One non-blocking step of the keep-alive command (if due).  It never
+         * waits on the socket alone, so terminal input is not starved. */
+        keep_alive_poll(ka);
         if (stdin_open && (fds[1].revents & (POLLIN | POLLHUP))) {
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
@@ -297,10 +380,10 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive)
     return 0;
 }
 
-static int finish_channel(LIBSSH2_CHANNEL *ch)
+static int finish_channel(SSHClient *c, LIBSSH2_CHANNEL *ch)
 {
     int status = libssh2_channel_get_exit_status(ch);
-    libssh2_channel_free(ch);
+    channel_release(c, ch);
     if (status < 0) {
         gs_error_set("wait: remote command exited without exit status or exit signal");
         return -1;
@@ -320,7 +403,11 @@ int ssh_capture(SSHClient *c, const char *command, char **stdout_text)
         return -1;
     }
     int rc = request_exec(c, ch, command);
-    if (rc != 0) { libssh2_channel_free(ch); gs_error_set("failed to expand remote path: %s", ssh_last_error(c->session, "exec failed")); return -1; }
+    if (rc != 0) {
+        channel_release(c, ch);
+        gs_error_set("failed to expand remote path: %s", ssh_last_error(c->session, "exec failed"));
+        return -1;
+    }
     Str out;
     str_init(&out);
     unsigned char buf[32768];
@@ -336,7 +423,7 @@ int ssh_capture(SSHClient *c, const char *command, char **stdout_text)
         else break;
     }
     int status = libssh2_channel_get_exit_status(ch);
-    libssh2_channel_free(ch);
+    channel_release(c, ch);
     if (status < 0) {
         str_free(&out);
         gs_error_set("wait: remote command exited without exit status or exit signal");
@@ -372,14 +459,79 @@ int ssh_run_command(SSHClient *c, const char *command, const char *project)
         remote = joined;
     }
     int rc = request_exec(c, ch, remote ? remote : "");
-    if (rc == 0) rc = pump(ch, c, 0);
-    if (rc == 0) rc = finish_channel(ch);
-    else libssh2_channel_free(ch);
+    if (rc == 0) rc = pump(ch, c, 0, NULL);
+    if (rc == 0) rc = finish_channel(c, ch);
+    else channel_release(c, ch);
     free(remote);
     return rc;
 }
 
-int ssh_interactive(SSHClient *c, const char *project)
+/* ---------- keep-alive transport adapter ----------
+ * Every callback runs on the thread that owns the SSH session.  Reads return
+ * -2 on EAGAIN instead of polling the socket themselves: the pump loop polls
+ * both stdin and the socket, which keeps the terminal responsive. */
+typedef struct {
+    SSHClient *c;
+    /* One budget per keep-alive cycle: open + exec together get 30 s, the
+     * same bound the scheduler applies to command execution afterwards. */
+    EstablishBudget establish;
+} KaAdapter;
+
+static void *ka_channel_open(void *ctx)
+{
+    KaAdapter *a = (KaAdapter *)ctx;
+    budget_start(&a->establish);
+    return (void *)new_channel_budget(a->c, &a->establish);
+}
+
+static int ka_channel_exec(void *ctx, void *ch, const char *command)
+{
+    KaAdapter *a = (KaAdapter *)ctx;
+    return request_exec_budget(a->c, (LIBSSH2_CHANNEL *)ch, command, &a->establish);
+}
+
+static long ka_channel_read(void *ctx, void *ch, int stream, char *buf, size_t len)
+{
+    (void)ctx;
+    ssize_t r = libssh2_channel_read_ex((LIBSSH2_CHANNEL *)ch, stream, buf, len);
+    if (r == LIBSSH2_ERROR_EAGAIN) return -2;
+    if (r < 0) return -1;
+    return (long)r;
+}
+
+static int ka_channel_eof(void *ctx, void *ch)
+{
+    (void)ctx;
+    return libssh2_channel_eof((LIBSSH2_CHANNEL *)ch) ? 1 : 0;
+}
+
+static int ka_channel_exit_status(void *ctx, void *ch)
+{
+    (void)ctx;
+    return libssh2_channel_get_exit_status((LIBSSH2_CHANNEL *)ch);
+}
+
+static void ka_channel_free(void *ctx, void *ch)
+{
+    KaAdapter *a = (KaAdapter *)ctx;
+    channel_release(a->c, (LIBSSH2_CHANNEL *)ch);
+}
+
+static long long ka_now_ms(void *ctx)
+{
+    (void)ctx;
+    return ssh_now_ms();
+}
+
+static void ka_log(void *ctx, const char *msg)
+{
+    (void)ctx;
+    /* Reached only with --verbose; stderr matches ui_verbosef's channel. */
+    fprintf(stderr, "%s\n", msg);
+}
+
+int ssh_interactive_ex(SSHClient *c, const char *project,
+                       const KeepAliveSettings *settings, int verbose)
 {
     LIBSSH2_CHANNEL *ch = ssh_new_channel(c);
     if (!ch) {
@@ -393,7 +545,7 @@ int ssh_interactive(SSHClient *c, const char *project)
         if (tty_size(STDIN_FILENO, &cols, &rows) != 0) { cols = 80; rows = 24; }
         if (tty_make_raw(STDIN_FILENO, &old_state) != 0) {
             gs_error_set("failed to set raw terminal mode: %s", strerror(errno));
-            libssh2_channel_free(ch);
+            channel_release(c, ch);
             return -1;
         }
         raw = 1;
@@ -408,7 +560,7 @@ int ssh_interactive(SSHClient *c, const char *project)
     int rc = request_pty(c, ch, term, cols, rows);
     if (rc != 0) {
         gs_error_set("failed to allocate PTY: %s", ssh_last_error(c->session, "PTY request failed"));
-        libssh2_channel_free(ch);
+        channel_release(c, ch);
         if (raw) tty_restore(STDIN_FILENO, &old_state);
         return -1;
     }
@@ -424,13 +576,34 @@ int ssh_interactive(SSHClient *c, const char *project)
     }
     if (rc != 0) {
         gs_error_set("failed to start shell: %s", ssh_last_error(c->session, "shell request failed"));
-        libssh2_channel_free(ch);
+        channel_release(c, ch);
         if (raw) tty_restore(STDIN_FILENO, &old_state);
         return -1;
     }
-    rc = pump(ch, c, 1);
+    /* Keep-alive starts only now: the SSH connection is authenticated and
+     * the interactive shell is up.  No immediate execution on startup. */
+    KeepAlive *ka = NULL;
+    if (settings && settings->enabled) {
+        KaAdapter adapter = { c, { 0 } };
+        KeepAliveIO io;
+        memset(&io, 0, sizeof(io));
+        io.ctx = &adapter;
+        io.channel_open = ka_channel_open;
+        io.channel_exec = ka_channel_exec;
+        io.channel_read = ka_channel_read;
+        io.channel_eof = ka_channel_eof;
+        io.channel_exit_status = ka_channel_exit_status;
+        io.channel_free = ka_channel_free;
+        io.now_ms = ka_now_ms;
+        io.log = ka_log;
+        ka = keep_alive_new(settings->command, settings->interval, &io, verbose);
+        /* A failure to set up this auxiliary feature must not kill the
+         * interactive session the user asked for. */
+    }
+    rc = pump(ch, c, 1, ka);
+    keep_alive_free(ka);
     int status = libssh2_channel_get_exit_status(ch);
-    libssh2_channel_free(ch);
+    channel_release(c, ch);
     if (raw) {
         signal(SIGWINCH, SIG_DFL);
         tty_restore(STDIN_FILENO, &old_state);
@@ -447,4 +620,9 @@ int ssh_interactive(SSHClient *c, const char *project)
         return -1;
     }
     return 0;
+}
+
+int ssh_interactive(SSHClient *c, const char *project)
+{
+    return ssh_interactive_ex(c, project, NULL, 0);
 }

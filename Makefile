@@ -1,4 +1,7 @@
 # Makefile for the native C implementation of gshell
+# Included .d files define rules before `all`; set the default goal explicitly
+# so a plain `make` keeps building the executable after the first build.
+.DEFAULT_GOAL := all
 CC      ?= cc
 PKGCSV  ?= pkg-config
 # The default installation is /opt/gshell/gshell with a PATH symlink at
@@ -47,6 +50,7 @@ SRC := \
 	src/cloud/keys.c \
 	src/utils/retry.c \
 	src/session/ssh_client.c \
+	src/session/keep_alive.c \
 	src/terminal/tty.c \
 	src/terminal/ui.c \
 	src/terminal/selector.c \
@@ -60,8 +64,9 @@ OBJ := $(SRC:.c=.o)
 LIB_OBJ := $(filter-out src/main.o,$(OBJ))
 BIN := gshell
 TEST_BIN := tests/test_runner
+SSH_TEST_BIN := tests/test_ssh_establish
 UI_PROBE := tests/ui_probe
-DEPS := $(OBJ:.o=.d) $(TEST_BIN).d $(UI_PROBE).d
+DEPS := $(OBJ:.o=.d) $(TEST_BIN).d $(SSH_TEST_BIN).d $(UI_PROBE).d
 
 -include $(DEPS)
 
@@ -83,12 +88,29 @@ $(BIN): $(OBJ)
 $(TEST_BIN): tests/test_runner.c $(LIB_OBJ)
 	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) -o $@ tests/test_runner.c $(LIB_OBJ) $(LDLIBS)
 
+# Link-time fakes let the SSH establishment tests drive the real ssh_client.c
+# code with scripted EAGAIN, a fake monotonic clock and no network.
+# libssh2_channel_open_session(), channel_exec() and session_disconnect() are
+# header macros, so the underlying functions are the ones to wrap.
+SSH_WRAPS := clock_gettime poll __poll_chk libssh2_channel_open_ex \
+             libssh2_session_last_errno libssh2_session_last_error \
+             libssh2_channel_process_startup libssh2_channel_free \
+             libssh2_channel_read_ex libssh2_channel_eof \
+             libssh2_channel_get_exit_status libssh2_session_disconnect_ex \
+             libssh2_session_free
+comma := ,
+SSH_WRAP_FLAGS := $(foreach s,$(SSH_WRAPS),-Wl$(comma)--wrap=$(s))
+
+$(SSH_TEST_BIN): tests/test_ssh_establish.c $(LIB_OBJ)
+	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) $(SSH_WRAP_FLAGS) -o $@ tests/test_ssh_establish.c $(LIB_OBJ) $(LDLIBS)
+
 $(UI_PROBE): tests/ui_probe.c $(LIB_OBJ)
 	$(CC) $(REQ_CFLAGS) $(CFLAGS) $(DEPFLAGS) $(CPPFLAGS) $(BASE_INC) $(CFLAGS_PKG) $(LDFLAGS) -o $@ tests/ui_probe.c $(LIB_OBJ) $(LDLIBS)
 
 test: CFLAGS += -O0 -g
-test: $(BIN) $(TEST_BIN) $(UI_PROBE)
+test: $(BIN) $(TEST_BIN) $(SSH_TEST_BIN) $(UI_PROBE)
 	./$(TEST_BIN)
+	./$(SSH_TEST_BIN)
 	@if command -v python3 >/dev/null 2>&1; then \
 		python3 tests/test_selector_pty.py ./$(BIN); \
 		python3 tests/test_ui_pty.py ./$(UI_PROBE); \
@@ -126,4 +148,4 @@ uninstall:
 	@echo "Removed the gshell executable; user configuration was preserved."
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN) $(UI_PROBE)
+	rm -f $(OBJ) $(DEPS) $(BIN) $(TEST_BIN) $(SSH_TEST_BIN) $(UI_PROBE)
