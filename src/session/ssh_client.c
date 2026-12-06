@@ -23,29 +23,37 @@ static const char *ssh_last_error(LIBSSH2_SESSION *session, const char *fallback
     return fallback;
 }
 
-static int wait_socket_fd(int fd)
+static int wait_socket_fd(int fd, short events)
 {
     struct pollfd pfd;
     pfd.fd = fd;
-    pfd.events = POLLIN | POLLOUT;
+    pfd.events = events;
     pfd.revents = 0;
     int rc = poll(&pfd, 1, 100);
     if (rc < 0 && errno == EINTR) return 0;
     return 0;
 }
 
+/* Waiting for POLLOUT on an already-writable socket returns immediately and
+ * turns an EAGAIN retry loop into a busy spin.  libssh2 tells us which
+ * direction it is actually blocked on, so wait only for that. */
 static int wait_socket(SSHClient *c)
 {
-    return wait_socket_fd((int)c->sock);
+    int dir = libssh2_session_block_directions(c->session);
+    short events = 0;
+    if (dir & LIBSSH2_SESSION_BLOCK_INBOUND) events |= POLLIN;
+    if (dir & LIBSSH2_SESSION_BLOCK_OUTBOUND) events |= POLLOUT;
+    if (!events) events = POLLIN | POLLOUT;
+    return wait_socket_fd((int)c->sock, events);
 }
 
 /* A monotonic clock and a single deadline shared by the non-blocking channel
  * open + exec stages.  Every wait is still a short socket poll, so the pump
  * loop keeps serving terminal input; the deadline only stops an endless
- * EAGAIN retry sequence.  The attempt cap is a fallback for the unlikely case
- * clock_gettime(CLOCK_MONOTONIC) fails: 3000 short waits is well above the
- * 300 waits a healthy 30 s / 100 ms budget needs. */
-#define SSH_ESTABLISH_MAX_ATTEMPTS 3000
+ * EAGAIN retry sequence.  The attempt cap is only a fallback for the unlikely
+ * case clock_gettime(CLOCK_MONOTONIC) fails; it must be generous enough not to
+ * preempt the normal 30 s / 100 ms budget (about 300 waits). */
+#define SSH_ESTABLISH_MAX_ATTEMPTS 100000
 
 typedef struct {
     long long start_ms;
@@ -156,7 +164,7 @@ int ssh_dial(const ConnectionInfo *info, SSHClient *out)
     int rc;
     do {
         rc = libssh2_session_handshake(session, sock);
-        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket_fd(sock);
+        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket_fd(sock, POLLIN | POLLOUT);
     } while (rc == LIBSSH2_ERROR_EAGAIN);
     if (rc != 0) {
         gs_error_set("failed to connect to cloud shell at %s:%d: %s", info->host, info->port,
@@ -168,7 +176,7 @@ int ssh_dial(const ConnectionInfo *info, SSHClient *out)
     /* InsecureIgnoreHostKey: Cloud Shell host keys rotate, so no verification. */
     do {
         rc = libssh2_userauth_publickey_fromfile(session, info->username, NULL, info->key_path, NULL);
-        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket_fd(sock);
+        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket_fd(sock, POLLIN | POLLOUT);
     } while (rc == LIBSSH2_ERROR_EAGAIN);
     if (rc != 0) {
         gs_error_set("failed to connect to cloud shell at %s:%d: %s", info->host, info->port,

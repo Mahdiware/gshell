@@ -93,6 +93,7 @@ $(TEST_BIN): tests/test_runner.c $(LIB_OBJ)
 # libssh2_channel_open_session(), channel_exec() and session_disconnect() are
 # header macros, so the underlying functions are the ones to wrap.
 SSH_WRAPS := clock_gettime poll __poll_chk libssh2_channel_open_ex \
+             libssh2_session_block_directions \
              libssh2_session_last_errno libssh2_session_last_error \
              libssh2_channel_process_startup libssh2_channel_free \
              libssh2_channel_read_ex libssh2_channel_eof \

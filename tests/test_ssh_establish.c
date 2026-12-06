@@ -34,7 +34,7 @@ typedef struct {
     int open_eagain, open_fail;
     int exec_eagain, exec_fail;
     int last_errno;
-    int open_calls, exec_calls, poll_calls;
+    int open_calls, exec_calls, poll_calls, poll_events, block_directions;
     int free_attempts, free_success, free_eagain;
     int disconnect_calls, session_free_calls;
 } Fake;
@@ -47,6 +47,7 @@ static void fake_reset(void)
 {
     memset(&fx, 0, sizeof(fx));
     fx.last_errno = LIBSSH2_ERROR_NONE;
+    fx.block_directions = LIBSSH2_SESSION_BLOCK_INBOUND;
 }
 
 static SSHClient fake_client(void)
@@ -70,8 +71,9 @@ int __wrap_clock_gettime(clockid_t id, struct timespec *ts)
     return __real_clock_gettime(id, ts);
 }
 
-static int fake_poll(int timeout)
+static int fake_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
+    if (fds && nfds > 0) fx.poll_events = fds[0].events;
     fx.poll_calls++;
     if (timeout > 0) fx.now_ms += timeout;
     return 0;   /* server never becomes readable: every step is EAGAIN */
@@ -80,8 +82,7 @@ static int fake_poll(int timeout)
 int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout);
 int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
-    (void)fds; (void)nfds;
-    return fake_poll(timeout);
+    return fake_poll(fds, nfds, timeout);
 }
 
 /* Optimized builds (including the sanitizer build) replace poll() with its
@@ -91,8 +92,8 @@ int __real___poll_chk(struct pollfd *fds, nfds_t nfds, int timeout,
 int __wrap___poll_chk(struct pollfd *fds, nfds_t nfds, int timeout,
                       size_t fdslen)
 {
-    (void)fds; (void)nfds; (void)fdslen;
-    return fake_poll(timeout);
+    (void)fdslen;
+    return fake_poll(fds, nfds, timeout);
 }
 
 LIBSSH2_CHANNEL *__wrap_libssh2_channel_open_ex(LIBSSH2_SESSION *s,
@@ -117,6 +118,12 @@ LIBSSH2_CHANNEL *__wrap_libssh2_channel_open_ex(LIBSSH2_SESSION *s,
     }
     fx.last_errno = LIBSSH2_ERROR_NONE;
     return (LIBSSH2_CHANNEL *)(void *)fake_channel;
+}
+
+int __wrap_libssh2_session_block_directions(LIBSSH2_SESSION *s)
+{
+    (void)s;
+    return fx.block_directions;
 }
 
 int __wrap_libssh2_session_last_errno(LIBSSH2_SESSION *s)
@@ -213,6 +220,15 @@ static void test_channel_open(void)
     CHECK(ssh_new_channel(&c) != NULL, "channel open succeeded after EAGAIN retries");
     CHECK(fx.open_calls == 4 && fx.poll_calls == 3,
           "open attempts/polls: %d/%d", fx.open_calls, fx.poll_calls);
+    CHECK(fx.poll_events == POLLIN, "wait follows libssh2 blocked direction: %d",
+          fx.poll_events);
+
+    /* A blocked write waits for POLLOUT, not a writable-socket busy spin. */
+    fake_reset();
+    fx.block_directions = LIBSSH2_SESSION_BLOCK_OUTBOUND;
+    fx.open_eagain = 1;
+    CHECK(ssh_new_channel(&c) != NULL, "channel open after outbound wait");
+    CHECK(fx.poll_events == POLLOUT, "outbound wait uses POLLOUT: %d", fx.poll_events);
 
     /* A real open failure is returned immediately; no pointless polling. */
     fake_reset();
