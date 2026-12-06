@@ -583,11 +583,11 @@ static int dispatch(CmdId cmd, Parsed *p)
         }
         return cmd_mount(p->pos[0]);
     case CMD_FORWARD:
-        if (p->npos != 1) {
-            gs_error_set("accepts 1 arg(s), received %d", (int)p->npos);
+        if (p->npos < 1) {
+            gs_error_set("requires at least 1 arg(s), only received 0");
             return -1;
         }
-        return cmd_forward(p->pos[0]);
+        return cmd_forward(p->pos, p->npos);
     case CMD_COMPLETION:
     case CMD_COMPLETION_BASH: case CMD_COMPLETION_ZSH:
     case CMD_COMPLETION_FISH: case CMD_COMPLETION_POWERSHELL:
@@ -649,7 +649,7 @@ static int select_account(CmdId cmd, Parsed *p)
     if (cmd == CMD_CP && p->npos < 2) return 0;
     if (cmd == CMD_RUN && p->npos < 1) return 0;
     if (cmd == CMD_MOUNT && p->npos != 1) return 0;
-    if (cmd == CMD_FORWARD && p->npos != 1) return 0;
+    if (cmd == CMD_FORWARD && p->npos < 1) return 0;
     /* With "--" or a lone "-", a root positional is not an account query.
      * Keep the historical missing-credentials error when none are registered. */
     if (root && !query && (p->dash_dash || (p->npos > 0 && !positional_is_query)) &&

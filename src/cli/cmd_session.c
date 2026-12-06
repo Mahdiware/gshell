@@ -64,14 +64,21 @@ int cmd_session(void)
     return irc;
 }
 
-/* `gshell forward 8000` / `gshell forward 3000:8000` opens the normal
- * interactive session with a local listener already attached.  More forwards
- * can be added from inside that session by typing the same command; all of
- * them live on this one SSH connection and die with it. */
-int cmd_forward(const char *spec)
+/* `gshell forward 8000`, `gshell forward 3000:8000` and any number of
+ * comma/space separated specifications open the normal interactive session
+ * with all local listeners already attached.  More forwards can be added from
+ * inside that session by typing the same command; all of them live on this
+ * one SSH connection and die with it.  Parsing and validation happen before
+ * any listener is opened, so a bad or busy port leaves no partial state. */
+int cmd_forward(char **args, size_t n)
 {
-    int local_port = 0, remote_port = 0;
-    if (port_forward_parse_spec(spec, &local_port, &remote_port) != 0) return -1;
+    PortForwardSpec specs[GS_PF_MAX_LISTENERS];
+    size_t count = 0;
+    char *text = gs_strjoin(args, n, " ");
+    if (!text) return -1;
+    int rc = port_forward_parse_specs(text, specs, GS_PF_MAX_LISTENERS, &count);
+    free(text);
+    if (rc != 0) return -1;
 
     char *project = NULL;
     if (resolve_project(&project) != 0) return -1;
@@ -81,13 +88,16 @@ int cmd_forward(const char *spec)
 
     SSHClient ssh;
     memset(&ssh, 0, sizeof(ssh));
-    int rc = connect_cloud_shell(&ssh);
+    rc = connect_cloud_shell(&ssh);
     if (rc != 0) { keep_alive_settings_free(&ka); free(project); return rc; }
 
     PortForwardManager *pf = port_forward_manager_new(&ssh);
-    rc = port_forward_add(pf, local_port, remote_port);
+    rc = port_forward_add_many(pf, specs, count);
     if (rc != 0) goto done;
-    printf("Forwarding localhost:%d -> remote:%d\n", local_port, remote_port);
+    for (size_t i = 0; i < count; i++) {
+        printf("Forwarding localhost:%d -> remote:%d\n",
+               specs[i].local_port, specs[i].remote_port);
+    }
     fflush(stdout);
     rc = ssh_forward_interactive(&ssh, project, ka.enabled ? &ka : NULL, cli_ctx.verbose, pf);
 

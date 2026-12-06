@@ -19,6 +19,9 @@ LIBSSH2_CHANNEL *ssh_new_channel(SSHClient *c);
 /* Release a channel on the existing session, retrying EAGAIN with short
  * bounded waits.  Used by keep-alive and by local forwarding. */
 void ssh_channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch);
+/* Like ssh_channel_release(), but bounded to a few hundred milliseconds for
+ * cleanup after the SSH transport has failed. */
+void ssh_channel_release_dead(SSHClient *c, LIBSSH2_CHANNEL *ch);
 
 /* Execute a command and capture stdout (stderr discarded unless it fails). */
 int ssh_capture(SSHClient *c, const char *command, char **stdout_text);

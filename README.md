@@ -100,6 +100,7 @@ gshell                            # choose an account and open a session
 gshell run "git status"
 gshell status
 gshell forward 8000            # interactive session with a local forward
+gshell forward 8080:6077,8081:6078  # several forwards in one command
 gshell cp ./project remote:~/
 ```
 
@@ -268,17 +269,29 @@ untrusted text in it.
 Google Cloud Shell will preserve a VM against Google's own inactivity or
 lifecycle policies, and it is not a substitute for a paid always-on instance.
 
-### `gshell forward <local-port>[:<remote-port>]`
+### `gshell forward <spec> [<spec> ...]`
 
-Opens the normal interactive Cloud Shell session and adds a local TCP listener
-before the session starts. Both forms are accepted:
+Opens the normal interactive Cloud Shell session and adds one or more local TCP
+listeners before the session starts. A specification is either a single port
+(identical local and remote ports) or `LOCAL:REMOTE`. Commas and/or whitespace
+separate specifications, and whitespace around commas is harmless:
 
 ```sh
-gshell forward 8000         # localhost:8000 -> remote:8000
-gshell forward 3000:8000    # localhost:3000 -> remote:8000
+gshell forward 8000                       # localhost:8000 -> remote:8000
+gshell forward 3000:8000                  # localhost:3000 -> remote:8000
+gshell forward 8080:6077,8081:6078        # two explicit mappings
+gshell forward 8080:6077 8081:6078        # same, separated by spaces
+gshell forward 2244,2243,2255             # identical local/remote ports
+gshell forward 2244 2243 2255             # same, separated by spaces
+gshell forward 2244,8080:6077,2255 8081:6078
 ```
 
-The listener binds to `127.0.0.1` only. Each accepted connection opens a
+Every specification is parsed and validated first. A malformed entry, a
+duplicate local port, a value outside 1..65535, more than 16 specifications, or
+a local port that is already in use makes the command fail without starting any
+listener; existing active forwards are left untouched.
+
+The listeners bind to `127.0.0.1` only. Each accepted connection opens a
 direct-tcpip channel on the **existing authenticated SSH session**; GShell does
 not open a second connection, start a background process, or add a forwarding
 management command. No separate `ssh` process is involved.
@@ -295,17 +308,23 @@ as Ctrl+C, Ctrl+D, Backspace, Tab and arrow keys keep their normal meaning.
 $ gshell forward 8000
 Forwarding localhost:8000 -> remote:8000
 $ ls
-$ gshell forward 3000:8000
-Forwarding localhost:3000 -> remote:8000
+$ gshell forward 3000:8000, 4000:5000
+Forwarding localhost:3000 -> remote:5000
+Forwarding localhost:4000 -> remote:5000
+$ pwd
+/home/mahdiware
 $ exit
 ```
 
-Multiple forwards are tracked internally for that one session. On exit, SSH
-disconnection, or a termination signal, all listeners and forwarding channels
-are closed before the SSH connection is released. Invalid or unavailable local
-ports are reported as errors; no tunnel is created in that case. Keep-alive
-(`-k` / `keep_alive.enabled`) continues to run on the same connection while
-forwards are active.
+Multiple forwards are tracked internally for that one session. All forwarding
+is tied to the current SSH session: exiting GShell closes every tunnel. On SSH
+disconnection GShell stops accepting new forwarded connections, releases all
+direct-tcpip channels while the libssh2 session is still valid, closes all
+local listeners, restores the terminal and exits with a clear error instead of
+crashing. Invalid or unavailable local ports are reported as errors; no tunnel
+is created in that case. Keep-alive (`-k` / `keep_alive.enabled`) continues to
+run on the same connection while forwards are active, and is stopped as soon as
+the transport fails.
 
 ### `gshell run <command...>`
 

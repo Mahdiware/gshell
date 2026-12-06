@@ -34,7 +34,7 @@ int cmd_run(char **args, size_t n);
 int cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_run);
 int cmd_mount(const char *dir);
 int cmd_session(void);
-int cmd_forward(const char *spec);
+int cmd_forward(char **args, size_t n);
 int session_keep_alive_settings(KeepAliveSettings *out);
 char *gshell_completion_script_nodesc(const char *shell);
 int cmd_complete(char **args, size_t n, int no_desc);

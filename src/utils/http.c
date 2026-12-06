@@ -52,6 +52,10 @@ static int perform_once(const char *url, const char *method, const char *body,
                         const char *const *extra_headers, int timeout_sec,
                         HttpResult *out, RetryEvent *event)
 {
+    /* The same HttpResult is reused across retry attempts: release a body
+     * from a previous attempt before a fresh memset (otherwise each retry
+     * leaks its response buffer). */
+    http_result_free(out);
     memset(out, 0, sizeof(*out));
     memset(event, 0, sizeof(*event));
 

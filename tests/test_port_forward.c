@@ -1,10 +1,10 @@
-/* Real-SSH integration test for local port forwarding.
+/* Real-SSH integration tests for local port forwarding.
  *
- * The test connects with ssh_dial() to an sshd that accepts the GShell key and
- * forwards local ports to a TCP echo server.  It exercises actual direct-tcpip
+ * The tests connect with ssh_dial() to an sshd that accepts the GShell key and
+ * forwards local ports to TCP echo servers.  They exercise actual direct-tcpip
  * channels on the authenticated connection (no mocks).  Set GS_TEST_SSH_HOST,
  * GS_TEST_SSH_PORT, GS_TEST_SSH_USER and GS_TEST_SSH_KEY to override the local
- * test sshd; the test is skipped when no such server is reachable.
+ * test sshd; the whole suite is skipped when no such server is reachable.
  */
 #include "gshell.h"
 #include "../src/session/ssh_client.h"
@@ -80,55 +80,65 @@ static int make_listener(int port)
     return fd;
 }
 
-/* Minimal single-client echo backend representing the service inside SSH. */
+/* Minimal multi-client echo backend representing a service inside SSH.
+ * Several browser-like connections can be active at the same time. */
+#define ECHO_CLIENTS 16
 typedef struct {
     int listen_fd;
-    int client_fd;
-    char buf[4096];
-    size_t len, off;
+    int client_fd[ECHO_CLIENTS];
+    char buf[ECHO_CLIENTS][4096];
+    size_t len[ECHO_CLIENTS], off[ECHO_CLIENTS];
 } EchoServer;
 
 static void echo_poll(EchoServer *e)
 {
-    if (e->client_fd < 0) {
-        int fd = accept4(e->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (fd >= 0) {
-            e->client_fd = fd;
+    int fd = accept4(e->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd >= 0) {
+        size_t slot = 0;
+        while (slot < ECHO_CLIENTS && e->client_fd[slot] >= 0) slot++;
+        if (slot < ECHO_CLIENTS) {
+            e->client_fd[slot] = fd;
+            e->len[slot] = e->off[slot] = 0;
+        } else close(fd);
+    }
+    for (size_t i = 0; i < ECHO_CLIENTS; i++) {
+        if (e->client_fd[i] < 0) continue;
+        if (e->off[i] < e->len[i]) {
+            ssize_t n = write(e->client_fd[i], e->buf[i] + e->off[i], e->len[i] - e->off[i]);
+            if (n > 0) {
+                e->off[i] += (size_t)n;
+                if (e->off[i] == e->len[i]) e->off[i] = e->len[i] = 0;
+            } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+                close(e->client_fd[i]); e->client_fd[i] = -1;
+            }
+            continue;
         }
-        return;
-    }
-    if (e->off < e->len) {
-        ssize_t n = write(e->client_fd, e->buf + e->off, e->len - e->off);
-        if (n > 0) { e->off += (size_t)n; if (e->off == e->len) e->off = e->len = 0; }
-        else if (n < 0 && errno != EINTR && errno != EAGAIN) { close(e->client_fd); e->client_fd = -1; }
-        return;
-    }
-    ssize_t n = read(e->client_fd, e->buf, sizeof(e->buf));
-    if (n > 0) {
-        e->len = (size_t)n; e->off = 0;
-    }
-    else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
-        close(e->client_fd);
-        e->client_fd = -1;
+        ssize_t n = read(e->client_fd[i], e->buf[i], sizeof(e->buf[i]));
+        if (n > 0) { e->len[i] = (size_t)n; e->off[i] = 0; }
+        else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+            close(e->client_fd[i]);
+            e->client_fd[i] = -1;
+        }
     }
 }
 
-static void pump_step(PortForwardManager *pf, EchoServer *e, int timeout_ms)
+static void pump_step(PortForwardManager *pf, EchoServer *echo, int necho, int timeout_ms)
 {
     struct pollfd fds[3 + GS_PF_MAX_LISTENERS + GS_PF_MAX_CONNECTIONS + 8];
     size_t cap = sizeof(fds) / sizeof(fds[0]);
-    fds[0].fd = e->listen_fd; fds[0].events = POLLIN; fds[0].revents = 0;
+    fds[0].fd = -1; fds[0].events = 0; fds[0].revents = 0;
+    if (g_ssh && (int)g_ssh->sock >= 0) {
+        fds[0].fd = (int)g_ssh->sock;
+        fds[0].events = POLLIN | POLLOUT;
+    }
     fds[1].fd = -1; fds[1].events = 0; fds[1].revents = 0;
     size_t n = port_forward_fill_pollfds(pf, fds + 2, cap - 2);
-    struct pollfd sf = { (int)g_ssh->sock, POLLIN | POLLOUT, 0 };
-    poll(&sf, 1, 0);
     poll(fds, (nfds_t)(n + 2), timeout_ms);
-    echo_poll(e); /* non-blocking accept/read/write; poll() above only sleeps */
-    port_forward_handle(pf, fds + 2, n, 0);
+    for (int i = 0; i < necho; i++) echo_poll(&echo[i]); /* non-blocking backend */
+    port_forward_handle(pf, fds + 2, n, getenv("GS_PF_VERBOSE") != NULL);
 }
 
-static int can_connect(PortForwardManager *pf, EchoServer *e, int port,
-                       const char *expect, int timeout_ms)
+static int client_open(int port, const char *payload)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
@@ -139,15 +149,21 @@ static int can_connect(PortForwardManager *pf, EchoServer *e, int port,
     a.sin_port = htons((unsigned short)port);
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0 &&
         errno != EINPROGRESS && errno != EAGAIN) { close(fd); return -1; }
-    struct pollfd p = { fd, POLLOUT, 0 };
-    if (poll(&p, 1, timeout_ms) <= 0) { close(fd); return -1; }
-    char buf[128];
-    ssize_t n = write(fd, expect, strlen(expect));
-    if (n <= 0) { close(fd); return -1; }
-    size_t got = 0;
+    size_t len = strlen(payload);
+    ssize_t wrote = write(fd, payload, len);
+    if (wrote != (ssize_t)len) { close(fd); return -1; }
+    return fd;
+}
+
+/* Wait until an already-open local client receives `expect`. */
+static int client_expect(PortForwardManager *pf, EchoServer *echo, int necho,
+                         int fd, const char *expect, int timeout_ms)
+{
+    size_t want = strlen(expect), got = 0;
+    char buf[256];
     long long end = now_ms() + timeout_ms;
-    while (got < strlen(expect) && now_ms() < end) {
-        pump_step(pf, e, 10);
+    while (got < want && now_ms() < end) {
+        pump_step(pf, echo, necho, 10);
         struct pollfd rfd = { fd, POLLIN, 0 };
         if (poll(&rfd, 1, 10) <= 0) continue;
         ssize_t r = read(fd, buf + got, sizeof(buf) - got);
@@ -155,8 +171,20 @@ static int can_connect(PortForwardManager *pf, EchoServer *e, int port,
         if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         break;
     }
+    return got == want && memcmp(buf, expect, got) == 0 ? 0 : -1;
+}
+
+static int can_connect(PortForwardManager *pf, EchoServer *echo, int necho, int port,
+                       const char *expect, int timeout_ms)
+{
+    int fd = client_open(port, expect);
+    if (fd < 0) return -1;
+    int rc = client_expect(pf, echo, necho, fd, expect, timeout_ms);
     close(fd);
-    return got == strlen(expect) && memcmp(buf, expect, got) == 0 ? 0 : -1;
+    /* Let the forwarding side observe EOF and close its SSH channel so the
+     * single-client echo backend can accept the next connection. */
+    if (pf) for (int i = 0; i < 8; i++) pump_step(pf, echo, necho, 5);
+    return rc;
 }
 
 /* Keep-alive uses the same channel adapter as the interactive session.  This
@@ -209,32 +237,111 @@ static void ka_free(void *ctx, void *ch)
 }
 static long long ka_now(void *ctx) { (void)ctx; return now_ms(); }
 
-int main(void)
+static int dial_ssh(SSHClient *ssh)
 {
     const char *host = env_or("GS_TEST_SSH_HOST", "127.0.0.1");
     const char *port = env_or("GS_TEST_SSH_PORT", "2222");
     const char *user = env_or("GS_TEST_SSH_USER", "mahdiware");
     const char *key = env_or("GS_TEST_SSH_KEY", "/home/mahdiware/.config/gshell/id_rsa");
-
-    int echo_port = find_free_port();
-    int echo_fd = make_listener(echo_port);
-    if (echo_port < 0 || echo_fd < 0) {
-        printf("SKIP: cannot start local echo server\n");
-        return 0;
-    }
-    EchoServer echo = { echo_fd, -1, { 0 }, 0, 0 };
-
     ConnectionInfo info;
     memset(&info, 0, sizeof(info));
     info.host = (char *)host;
     info.port = atoi(port);
     info.username = (char *)user;
     info.key_path = (char *)key;
+    memset(ssh, 0, sizeof(*ssh));
+    return ssh_dial(&info, ssh);
+}
+
+static void drop_transport(SSHClient *ssh)
+{
+    /* Termux-style abrupt network loss: the SSH transport disappears while
+     * local clients/channels may still be active. */
+    if ((int)ssh->sock >= 0) shutdown((int)ssh->sock, SHUT_RDWR);
+    if ((int)ssh->sock >= 0) close((int)ssh->sock);
+    ssh->sock = (libssh2_socket_t)-1;
+}
+
+/* Reproduce the production crash: an active forwarded client is downloading
+ * when the SSH transport vanishes.  The old code freed the ForwardConn from
+ * inside port_forward_shutdown() and then dereferenced it in
+ * port_forward_handle(), segfaulting. */
+static void test_disconnect_active(SSHClient *ssh, EchoServer *echo, int echo_port)
+{
+    PortForwardManager *pf = port_forward_manager_new(ssh);
+    CHECK(pf != NULL, "active-disconnect manager");
+    int local = find_free_port();
+    CHECK(port_forward_add(pf, local, echo_port) == 0, "active-disconnect listener: %s", gs_error());
+    int client = client_open(local, "active-download");
+    CHECK(client >= 0, "active-disconnect client");
+    for (int i = 0; i < 20; i++) pump_step(pf, echo, 1, 5);
+    CHECK(client_expect(pf, echo, 1, client, "active-download", 3000) == 0,
+          "data flowed before disconnect");
+    drop_transport(ssh);
+    for (int i = 0; i < 12; i++) pump_step(pf, echo, 1, 5);
+    CHECK(port_forward_transport_lost(pf) == 1, "transport loss recorded with active client");
+    CHECK(port_forward_is_dead(pf) == 1, "manager dead after active disconnect");
+    CHECK(can_connect(NULL, echo, 2, local, "x", 300) != 0, "listener closed after active disconnect");
+    /* Cleanup through the same path twice must be harmless. */
+    port_forward_shutdown(pf);
+    port_forward_manager_free(pf);
+    close(client);
+}
+
+/* Disconnect while a direct-tcpip channel is still being opened. */
+static void test_disconnect_opening(SSHClient *ssh, EchoServer *echo, int echo_port)
+{
+    PortForwardManager *pf = port_forward_manager_new(ssh);
+    CHECK(pf != NULL, "opening-disconnect manager");
+    int local = find_free_port();
+    CHECK(port_forward_add(pf, local, echo_port) == 0, "opening-disconnect listener: %s", gs_error());
+    CHECK(client_open(local, "x") >= 0, "opening-disconnect client");
+    drop_transport(ssh); /* before the first channel-open step */
+    for (int i = 0; i < 8; i++) pump_step(pf, echo, 1, 5);
+    CHECK(port_forward_transport_lost(pf) == 1, "transport loss recorded during channel open");
+    CHECK(can_connect(NULL, echo, 2, local, "x", 300) != 0, "listener closed during channel open");
+    port_forward_manager_free(pf);
+}
+
+/* Disconnect with no local client at all: an idle listener must still close. */
+static void test_disconnect_idle(SSHClient *ssh, EchoServer *echo, int echo_port)
+{
+    PortForwardManager *pf = port_forward_manager_new(ssh);
+    CHECK(pf != NULL, "idle-disconnect manager");
+    int local = find_free_port();
+    CHECK(port_forward_add(pf, local, echo_port) == 0, "idle-disconnect listener: %s", gs_error());
+    drop_transport(ssh);
+    for (int i = 0; i < 8; i++) pump_step(pf, echo, 1, 5);
+    CHECK(port_forward_transport_lost(pf) == 1, "idle listener detects transport loss");
+    CHECK(port_forward_is_dead(pf) == 1, "idle manager shut down");
+    CHECK(can_connect(NULL, echo, 2, local, "x", 300) != 0, "idle listener closed after disconnect");
+    port_forward_manager_free(pf);
+}
+
+int main(void)
+{
+    const char *host = env_or("GS_TEST_SSH_HOST", "127.0.0.1");
+    const char *port = env_or("GS_TEST_SSH_PORT", "2222");
+
+    int echo_port1 = find_free_port(), echo_port2 = find_free_port();
+    int echo_fd1 = make_listener(echo_port1), echo_fd2 = make_listener(echo_port2);
+    if (echo_port1 < 0 || echo_fd1 < 0 || echo_port2 < 0 || echo_fd2 < 0) {
+        printf("SKIP: cannot start local echo servers\n");
+        return 0;
+    }
+    EchoServer echo[2];
+    memset(echo, 0, sizeof(echo));
+    echo[0].listen_fd = echo_fd1;
+    echo[1].listen_fd = echo_fd2;
+    for (size_t i = 0; i < ECHO_CLIENTS; i++) {
+        echo[0].client_fd[i] = -1;
+        echo[1].client_fd[i] = -1;
+    }
+
     SSHClient ssh;
-    memset(&ssh, 0, sizeof(ssh));
-    if (ssh_dial(&info, &ssh) != 0) {
+    if (dial_ssh(&ssh) != 0) {
         printf("SKIP: no test SSH server at %s:%s (%s)\n", host, port, gs_error());
-        close(echo_fd);
+        close(echo_fd1); close(echo_fd2);
         return 0;
     }
     printf("SSH test server: %s:%s\n", host, port);
@@ -246,13 +353,13 @@ int main(void)
     /* 1/2: identical and different local/remote ports. */
     int local1 = find_free_port(), local2 = find_free_port();
     CHECK(local1 > 0 && local2 > 0 && local1 != local2, "free local ports");
-    CHECK(port_forward_add(pf, local1, echo_port) == 0, "add first forward: %s", gs_error());
+    CHECK(port_forward_add(pf, local1, echo_port1) == 0, "add first forward: %s", gs_error());
     CHECK(port_forward_count(pf) == 1, "one listener");
-    CHECK(can_connect(pf, &echo, local1, "alpha", 12000) == 0, "identical-port forward echoed data");
-    CHECK(port_forward_add(pf, local2, echo_port) == 0, "add second forward: %s", gs_error());
+    CHECK(can_connect(pf, echo, 2, local1, "alpha", 12000) == 0, "identical-port forward echoed data");
+    CHECK(port_forward_add(pf, local2, echo_port2) == 0, "add second forward: %s", gs_error());
     CHECK(port_forward_count(pf) == 2, "two listeners");
-    CHECK(can_connect(pf, &echo, local2, "beta", 12000) == 0, "different-port forward echoed data");
-    CHECK(can_connect(pf, &echo, local1, "gamma", 12000) == 0, "first forward still works after second added");
+    CHECK(can_connect(pf, echo, 2, local2, "beta", 12000) == 0, "different-port forward echoed data");
+    CHECK(can_connect(pf, echo, 2, local1, "gamma", 12000) == 0, "first forward still works after second added");
 
     /* 3: invalid input and unavailable local port. */
     int lp = 0, rp = 0;
@@ -261,14 +368,24 @@ int main(void)
     const char *bad[] = { "", "x", "0", "65536", "8000:", ":8000", "1:2:3", "-1", "80a", "8000:0" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         CHECK(port_forward_parse_spec(bad[i], &lp, &rp) != 0, "rejected bad spec \"%s\"", bad[i]);
-    CHECK(port_forward_add(pf, local1, echo_port) != 0 &&
+
+    PortForwardSpec multi[2];
+    size_t nmulti = 0;
+    CHECK(port_forward_parse_specs("8080:6077, 8081:6078", multi, 2, &nmulti) == 0 &&
+          nmulti == 2 && multi[0].local_port == 8080 && multi[0].remote_port == 6077 &&
+          multi[1].local_port == 8081 && multi[1].remote_port == 6078, "multi-spec parser");
+    CHECK(port_forward_parse_specs("2244, 8080:6077, 2255 8081:6078", multi, 2, &nmulti) != 0,
+          "mixed specs rejected when capacity too small");
+    CHECK(port_forward_parse_specs("8080,,6077", multi, 2, &nmulti) != 0, "empty field rejected");
+
+    CHECK(port_forward_add(pf, local1, echo_port1) != 0 &&
           strstr(gs_error(), "already forwarded") != NULL, "duplicate local port rejected");
     int busy = make_listener(0);
     struct sockaddr_in a;
     socklen_t alen = sizeof(a);
     getsockname(busy, (struct sockaddr *)&a, &alen);
     int busy_port = ntohs(a.sin_port);
-    CHECK(port_forward_add(pf, busy_port, echo_port) != 0 &&
+    CHECK(port_forward_add(pf, busy_port, echo_port1) != 0 &&
           strstr(gs_error(), "127.0.0.1") != NULL, "busy local port error: %s", gs_error());
     close(busy);
 
@@ -289,35 +406,68 @@ int main(void)
     long long end = now_ms() + 3500;
     while (now_ms() < end && kctx.opened == 0) {
         keep_alive_poll(ka);
-        pump_step(pf, &echo, 20);
+        pump_step(pf, echo, 2, 20);
     }
     CHECK(kctx.opened > 0, "keep-alive executed on same SSH connection");
     keep_alive_free(ka);
-    CHECK(can_connect(pf, &echo, local1, "delta", 12000) == 0, "forward still works after keep-alive");
+    CHECK(can_connect(pf, echo, 2, local1, "delta", 12000) == 0, "forward still works after keep-alive");
 
-    /* 5: normal cleanup closes listeners and channels. */
-    port_forward_manager_free(pf);
-    CHECK(can_connect(NULL, &echo, local1, "x", 300) != 0, "listener closed after manager free");
-    CHECK(can_connect(NULL, &echo, local2, "x", 300) != 0, "second listener closed after manager free");
+    /* 5: multiple listeners committed in one atomic batch, with simultaneous
+     * browser-like clients on both tunnels. */
+    PortForwardManager *multi_pf = port_forward_manager_new(&ssh);
+    CHECK(multi_pf != NULL, "multi-listener manager");
+    int ml1 = find_free_port(), ml2 = find_free_port();
+    PortForwardSpec batch[2] = { { ml1, echo_port1 }, { ml2, echo_port2 } };
+    CHECK(port_forward_add_many(multi_pf, batch, 2) == 0 && port_forward_count(multi_pf) == 2,
+          "batch added two listeners: %s", gs_error());
+    int c1 = client_open(ml1, "tunnel-one");
+    int c2 = client_open(ml2, "tunnel-two");
+    CHECK(c1 >= 0 && c2 >= 0, "two simultaneous clients");
+    CHECK(client_expect(multi_pf, echo, 2, c1, "tunnel-one", 12000) == 0,
+          "data through first batch tunnel");
+    CHECK(client_expect(multi_pf, echo, 2, c2, "tunnel-two", 12000) == 0,
+          "data through second batch tunnel");
+    CHECK(write(c1, "again-one", 9) == 9, "write to first tunnel again");
+    CHECK(client_expect(multi_pf, echo, 2, c1, "again-one", 5000) == 0,
+          "first tunnel still alive after second traffic");
+    close(c1); close(c2);
 
-    /* 6: abrupt SSH disconnect is handled without leaking listeners. */
-    pf = port_forward_manager_new(&ssh);
-    int local3 = find_free_port();
-    CHECK(port_forward_add(pf, local3, echo_port) == 0, "forward before disconnect");
-    close((int)ssh.sock);
-    ssh.sock = (libssh2_socket_t)-1;
-    for (int i = 0; i < 8; i++) {
-        struct pollfd f[2];
-        f[0].fd = echo_fd; f[0].events = POLLIN; f[0].revents = 0;
-        size_t n = port_forward_fill_pollfds(pf, f + 1, 1);
-        poll(f, (nfds_t)n + 1, 10);
-        port_forward_handle(pf, f + 1, n, 0);
-    }
-    CHECK(can_connect(NULL, &echo, local3, "x", 300) != 0, "listener closed after SSH disconnect");
+    /* A failed batch must leave the existing two listeners running. */
+    int held_busy = make_listener(busy_port);
+    PortForwardSpec bad_batch[2] = { { find_free_port(), echo_port1 }, { busy_port, echo_port1 } };
+    CHECK(port_forward_add_many(multi_pf, bad_batch, 2) != 0 &&
+          port_forward_count(multi_pf) == 2, "failed batch left existing tunnels intact");
+    CHECK(can_connect(multi_pf, echo, 2, ml1, "still-here", 12000) == 0,
+          "existing tunnel works after failed batch");
+    close(held_busy);
+
+    /* 6: normal cleanup closes listeners and channels. */
+    port_forward_manager_free(multi_pf);
+    CHECK(can_connect(NULL, echo, 2, ml1, "x", 300) != 0, "batch listener closed after free");
+    CHECK(can_connect(NULL, echo, 2, ml2, "x", 300) != 0, "second batch listener closed");
     port_forward_manager_free(pf);
+    CHECK(can_connect(NULL, echo, 2, local1, "x", 300) != 0, "listener closed after manager free");
+    CHECK(can_connect(NULL, echo, 2, local2, "x", 300) != 0, "second listener closed after manager free");
     ssh_close(&ssh);
-    close(echo_fd);
 
+    /* 7: Termux-style network-loss regressions, each on a fresh session. */
+    if (dial_ssh(&ssh) == 0) {
+        g_ssh = &ssh;
+        test_disconnect_active(&ssh, echo, echo_port1);
+        ssh_close(&ssh);
+    }
+    if (dial_ssh(&ssh) == 0) {
+        g_ssh = &ssh;
+        test_disconnect_opening(&ssh, echo, echo_port1);
+        ssh_close(&ssh);
+    }
+    if (dial_ssh(&ssh) == 0) {
+        g_ssh = &ssh;
+        test_disconnect_idle(&ssh, echo, echo_port1);
+        ssh_close(&ssh);
+    }
+
+    close(echo_fd1); close(echo_fd2);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

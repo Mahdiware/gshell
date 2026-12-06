@@ -26,6 +26,24 @@ static const char *ssh_last_error(LIBSSH2_SESSION *session, const char *fallback
     return fallback;
 }
 
+/* libssh2 errors that mean the SSH transport itself is gone (not a channel
+ * level refusal).  All channels and forwards on the session are then invalid. */
+static int ssh_fatal_error(int err)
+{
+    return err == LIBSSH2_ERROR_SOCKET_NONE ||
+           err == LIBSSH2_ERROR_SOCKET_SEND ||
+           err == LIBSSH2_ERROR_SOCKET_DISCONNECT ||
+           err == LIBSSH2_ERROR_SOCKET_RECV ||
+           err == LIBSSH2_ERROR_SOCKET_TIMEOUT ||
+           err == LIBSSH2_ERROR_TIMEOUT ||
+           err == LIBSSH2_ERROR_BAD_SOCKET;
+}
+
+static int session_transport_failed(LIBSSH2_SESSION *s)
+{
+    return s && ssh_fatal_error(libssh2_session_last_errno(s));
+}
+
 static int wait_socket_fd(int fd, short events)
 {
     struct pollfd pfd;
@@ -42,6 +60,7 @@ static int wait_socket_fd(int fd, short events)
  * direction it is actually blocked on, so wait only for that. */
 static int wait_socket(SSHClient *c)
 {
+    if (!c || !c->session) return 0;
     int dir = libssh2_session_block_directions(c->session);
     short events = 0;
     if (dir & LIBSSH2_SESSION_BLOCK_INBOUND) events |= POLLIN;
@@ -92,13 +111,28 @@ static int budget_expired(EstablishBudget *b)
  * authenticated SSH session and socket stay intact. */
 void ssh_channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch)
 {
-    if (!c || !ch) return;
+    if (!c || !ch || !c->session) return;
     EstablishBudget b;
     budget_start(&b);
     for (;;) {
         int rc = libssh2_channel_free(ch);
         if (rc == 0 || rc != LIBSSH2_ERROR_EAGAIN) return;
+        if (session_transport_failed(c->session)) return; /* transport is gone */
         if (budget_expired(&b)) return;   /* best effort; never spin forever */
+        wait_socket(c);
+    }
+}
+
+/* Cleanup after network loss must not spin for the normal 30 s stage budget:
+ * a dead socket can report POLLOUT while libssh2 keeps returning EAGAIN. */
+void ssh_channel_release_dead(SSHClient *c, LIBSSH2_CHANNEL *ch)
+{
+    if (!c || !ch || !c->session) return;
+    long long start = ssh_now_ms();
+    for (int i = 0; i < 32; i++) {
+        int rc = libssh2_channel_free(ch);
+        if (rc == 0 || rc != LIBSSH2_ERROR_EAGAIN) return;
+        if (ssh_now_ms() - start > 200) return;
         wait_socket(c);
     }
 }
@@ -197,12 +231,18 @@ int ssh_dial(const ConnectionInfo *info, SSHClient *out)
 
 void ssh_close(SSHClient *c)
 {
-    if (!c || !c->session) return;
-    libssh2_session_disconnect(c->session, "Client disconnect");
-    libssh2_session_free(c->session);
-    close((int)c->sock);
+    if (!c) return;
+    LIBSSH2_SESSION *session = c->session;
+    libssh2_socket_t sock = c->sock;
+    /* Invalidate the handle first: no cleanup path can re-enter with a
+     * half-freed session, and the socket is closed exactly once. */
     c->session = NULL;
-    c->sock = 0;
+    c->sock = (libssh2_socket_t)-1;
+    if (session) {
+        libssh2_session_disconnect(session, "Client disconnect");
+        libssh2_session_free(session);
+    }
+    if (sock >= 0) close((int)sock);
 }
 
 static LIBSSH2_CHANNEL *new_channel_budget(SSHClient *c, EstablishBudget *b)
@@ -252,12 +292,15 @@ static int request_exec(SSHClient *c, LIBSSH2_CHANNEL *ch, const char *command)
 
 static int request_shell(SSHClient *c, LIBSSH2_CHANNEL *ch)
 {
-    int rc;
-    do {
-        rc = libssh2_channel_shell(ch);
-        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket(c);
-    } while (rc == LIBSSH2_ERROR_EAGAIN);
-    return rc;
+    EstablishBudget b;
+    budget_start(&b);
+    for (;;) {
+        int rc = libssh2_channel_shell(ch);
+        if (rc != LIBSSH2_ERROR_EAGAIN) return rc;
+        if (session_transport_failed(c->session) || budget_expired(&b))
+            return LIBSSH2_ERROR_SOCKET_DISCONNECT;
+        wait_socket(c);
+    }
 }
 
 /* Build the SSH terminal mode blob: ECHO=1, ispeed/ospeed=14400. */
@@ -281,13 +324,16 @@ static int request_pty(SSHClient *c, LIBSSH2_CHANNEL *ch, const char *term, int 
     unsigned char modes[64];
     size_t mlen = 0;
     pty_modes(modes, &mlen);
-    int rc;
-    do {
-        rc = libssh2_channel_request_pty_ex(ch, term, (unsigned int)strlen(term), (const char *)modes,
-                                            (unsigned int)mlen, cols, rows, 0, 0);
-        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket(c);
-    } while (rc == LIBSSH2_ERROR_EAGAIN);
-    return rc;
+    EstablishBudget b;
+    budget_start(&b);
+    for (;;) {
+        int rc = libssh2_channel_request_pty_ex(ch, term, (unsigned int)strlen(term), (const char *)modes,
+                                                (unsigned int)mlen, cols, rows, 0, 0);
+        if (rc != LIBSSH2_ERROR_EAGAIN) return rc;
+        if (session_transport_failed(c->session) || budget_expired(&b))
+            return LIBSSH2_ERROR_SOCKET_DISCONNECT;
+        wait_socket(c);
+    }
 }
 
 /* Local commands typed at the interactive prompt are recognised before they
@@ -316,10 +362,19 @@ static int write_channel_bytes(SSHClient *c, LIBSSH2_CHANNEL *ch,
                                const char *data, size_t len)
 {
     size_t off = 0;
+    EstablishBudget b;
+    budget_start(&b);
     while (off < len) {
         ssize_t w = libssh2_channel_write(ch, data + off, len - off);
         if (w > 0) { off += (size_t)w; continue; }
-        if (w == LIBSSH2_ERROR_EAGAIN) { wait_socket(c); continue; }
+        if (w == LIBSSH2_ERROR_EAGAIN) {
+            if (session_transport_failed(c->session) || budget_expired(&b)) {
+                gs_error_set("SSH connection disconnected");
+                return -1;
+            }
+            wait_socket(c);
+            continue;
+        }
         gs_error_set("failed to write to SSH channel: %s",
                      ssh_last_error(c->session, "write failed"));
         return -1;
@@ -436,18 +491,23 @@ static void run_forward_line(InputScan *scan, PortForwardManager *pf)
     snprintf(echo, sizeof(echo), "%s%s", GS_FORWARD_PREFIX, spec);
     print_local(scan, echo);
 
-    int local_port = 0, remote_port = 0;
-    if (port_forward_parse_spec(spec, &local_port, &remote_port) != 0 ||
-        port_forward_add(pf, local_port, remote_port) != 0) {
+    /* The CLI and the in-session command share one parser and one atomic
+     * listener setup; there is no second SSH connection. */
+    PortForwardSpec forwards[GS_PF_MAX_LISTENERS];
+    size_t count = 0;
+    if (port_forward_parse_specs(spec, forwards, GS_PF_MAX_LISTENERS, &count) != 0 ||
+        port_forward_add_many(pf, forwards, count) != 0) {
         char msg[GS_FORWARD_LINE_MAX + 64];
         snprintf(msg, sizeof(msg), "forward: %s", gs_error());
         print_local(scan, msg);
         return;
     }
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Forwarding localhost:%d -> remote:%d",
-             local_port, remote_port);
-    print_local(scan, msg);
+    for (size_t i = 0; i < count; i++) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Forwarding localhost:%d -> remote:%d",
+                 forwards[i].local_port, forwards[i].remote_port);
+        print_local(scan, msg);
+    }
 }
 
 static int scan_input(InputScan *scan, SSHClient *c, LIBSSH2_CHANNEL *ch,
@@ -535,6 +595,14 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
     while (!libssh2_channel_eof(ch)) {
         if (got_signal) {
             gs_error_set("interrupted by signal %d", (int)got_signal);
+            keep_alive_stop(ka);
+            return -1;
+        }
+        if (!s || session_transport_failed(s)) {
+            /* A dead SSH transport invalidates the shell channel as well as
+             * every forwarding channel; leave the loop before touching it. */
+            gs_error_set("SSH connection disconnected");
+            keep_alive_stop(ka);
             return -1;
         }
         struct pollfd fds[3 + GS_PF_MAX_LISTENERS + GS_PF_MAX_CONNECTIONS + 8];
@@ -558,6 +626,15 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
             return -1;
         }
         if (interactive && pf) port_forward_handle(pf, fds + nfds, pfn, verbose);
+        if (interactive && pf && port_forward_transport_lost(pf)) {
+            /* port_forward_handle() has already released every channel and
+             * listener.  Stop the scheduler before it can open a channel on
+             * the now-invalid session and unwind; interactive_impl() prints
+             * the shutdown messages once for every disconnect path. */
+            keep_alive_stop(ka);
+            gs_error_set("SSH connection disconnected");
+            return -1;
+        }
         /* One non-blocking step of the keep-alive command (if due).  It never
          * waits on the socket alone, so terminal input is not starved. */
         keep_alive_poll(ka);
@@ -565,14 +642,28 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
                 if (scan.pf) {
-                    if (scan_input(&scan, c, ch, (const char *)buf, (size_t)r) != 0) return -1;
+                    if (scan_input(&scan, c, ch, (const char *)buf, (size_t)r) != 0) {
+                        keep_alive_stop(ka);
+                        return -1;
+                    }
                 } else {
                     size_t off = 0;
+                    EstablishBudget wb;
+                    budget_start(&wb);
                     while (off < (size_t)r) {
                         ssize_t w = libssh2_channel_write(ch, (const char *)buf + off, (size_t)r - off);
                         if (w > 0) { off += (size_t)w; continue; }
-                        if (w == LIBSSH2_ERROR_EAGAIN) { wait_socket(c); continue; }
+                        if (w == LIBSSH2_ERROR_EAGAIN) {
+                            if (session_transport_failed(s) || budget_expired(&wb)) {
+                                gs_error_set("SSH connection disconnected");
+                                keep_alive_stop(ka);
+                                return -1;
+                            }
+                            wait_socket(c);
+                            continue;
+                        }
                         gs_error_set("failed to write to SSH channel: %s", ssh_last_error(s, "write failed"));
+                        keep_alive_stop(ka);
                         return -1;
                     }
                 }
@@ -586,11 +677,14 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                 }
                 scan.state = 0;
                 if (!eof_sent) {
-                    int rc;
-                    do {
-                        rc = libssh2_channel_send_eof(ch);
-                        if (rc == LIBSSH2_ERROR_EAGAIN) wait_socket(c);
-                    } while (rc == LIBSSH2_ERROR_EAGAIN);
+                    EstablishBudget eb;
+                    budget_start(&eb);
+                    for (;;) {
+                        int rc = libssh2_channel_send_eof(ch);
+                        if (rc != LIBSSH2_ERROR_EAGAIN) break;
+                        if (session_transport_failed(s) || budget_expired(&eb)) break;
+                        wait_socket(c);
+                    }
                     eof_sent = 1;
                 }
             }
@@ -612,7 +706,20 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                     }
                     continue;
                 }
-                if (r == LIBSSH2_ERROR_EAGAIN) { wait_socket(c); break; }
+                if (r == LIBSSH2_ERROR_EAGAIN) {
+                    if (session_transport_failed(s)) {
+                        gs_error_set("SSH connection disconnected");
+                        keep_alive_stop(ka);
+                        return -1;
+                    }
+                    wait_socket(c);
+                    break;
+                }
+                if (r < 0 && session_transport_failed(s)) {
+                    gs_error_set("SSH connection disconnected");
+                    keep_alive_stop(ka);
+                    return -1;
+                }
                 break;
             }
         }
@@ -677,16 +784,22 @@ int ssh_capture(SSHClient *c, const char *command, char **stdout_text)
     Str out;
     str_init(&out);
     unsigned char buf[32768];
+    EstablishBudget read_budget;
+    budget_start(&read_budget);
     while (!libssh2_channel_eof(ch)) {
         ssize_t r = libssh2_channel_read_ex(ch, 0, (char *)buf, sizeof(buf));
-        if (r > 0) str_appendn(&out, (const char *)buf, (size_t)r);
-        else if (r == LIBSSH2_ERROR_EAGAIN) wait_socket(c);
-        else if (r < 0) break;
+        if (r > 0) { str_appendn(&out, (const char *)buf, (size_t)r); continue; }
+        if (r == LIBSSH2_ERROR_EAGAIN) {
+            if (session_transport_failed(c->session) || budget_expired(&read_budget)) break;
+            wait_socket(c);
+            continue;
+        }
+        break;
     }
     for (;;) {
         ssize_t r = libssh2_channel_read_ex(ch, 0, (char *)buf, sizeof(buf));
-        if (r > 0) str_appendn(&out, (const char *)buf, (size_t)r);
-        else break;
+        if (r > 0) { str_appendn(&out, (const char *)buf, (size_t)r); continue; }
+        break;
     }
     int status = libssh2_channel_get_exit_status(ch);
     ssh_channel_release(c, ch);
@@ -819,7 +932,7 @@ static int interactive_impl(SSHClient *c, const char *project,
     int cols = 80, rows = 24;
     struct termios old_state;
     int raw = 0;
-    struct sigaction old_win, old_int, old_term, old_hup;
+    struct sigaction old_win, old_int, old_term, old_hup, old_pipe;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
@@ -829,13 +942,20 @@ static int interactive_impl(SSHClient *c, const char *project,
     sigaction(SIGINT, &sa, &old_int);
     sigaction(SIGTERM, &sa, &old_term);
     sigaction(SIGHUP, &sa, &old_hup);
+    /* A browser closing a forwarded connection while we write to its local
+     * socket must not kill the session with SIGPIPE.  Forwarding writes also
+     * use MSG_NOSIGNAL; this covers stdout/stderr and stdin-to-channel writes. */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPIPE, &sa, &old_pipe);
     if (tty_isatty(STDIN_FILENO)) {
         if (tty_size(STDIN_FILENO, &cols, &rows) != 0) { cols = 80; rows = 24; }
         if (tty_make_raw(STDIN_FILENO, &old_state) != 0) {
             gs_error_set("failed to set raw terminal mode: %s", strerror(errno));
             ssh_channel_release(c, ch);
             sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
-            sigaction(SIGHUP, &old_hup, NULL);
+            sigaction(SIGHUP, &old_hup, NULL); sigaction(SIGPIPE, &old_pipe, NULL);
             if (own_pf) port_forward_manager_free(pf);
             return -1;
         }
@@ -851,7 +971,7 @@ static int interactive_impl(SSHClient *c, const char *project,
         ssh_channel_release(c, ch);
         if (raw) sigaction(SIGWINCH, &old_win, NULL);
         sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
-        sigaction(SIGHUP, &old_hup, NULL);
+        sigaction(SIGHUP, &old_hup, NULL); sigaction(SIGPIPE, &old_pipe, NULL);
         if (raw) tty_restore(STDIN_FILENO, &old_state);
         if (own_pf) port_forward_manager_free(pf);
         return -1;
@@ -871,7 +991,7 @@ static int interactive_impl(SSHClient *c, const char *project,
         ssh_channel_release(c, ch);
         if (raw) sigaction(SIGWINCH, &old_win, NULL);
         sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
-        sigaction(SIGHUP, &old_hup, NULL);
+        sigaction(SIGHUP, &old_hup, NULL); sigaction(SIGPIPE, &old_pipe, NULL);
         if (raw) tty_restore(STDIN_FILENO, &old_state);
         if (own_pf) port_forward_manager_free(pf);
         return -1;
@@ -900,13 +1020,23 @@ static int interactive_impl(SSHClient *c, const char *project,
      * commands; a plain session must never intercept shell input. */
     rc = pump(ch, c, 1, ka, pf, raw, verbose, !own_pf);
     keep_alive_free(ka);
-    int status = libssh2_channel_get_exit_status(ch);
-    ssh_channel_release(c, ch);
+    int lost = (pf && port_forward_transport_lost(pf)) || session_transport_failed(c->session);
+    int status = lost ? -1 : libssh2_channel_get_exit_status(ch);
+    if (lost) ssh_channel_release_dead(c, ch);
+    else ssh_channel_release(c, ch);
     if (raw) sigaction(SIGWINCH, &old_win, NULL);
     sigaction(SIGINT, &old_int, NULL); sigaction(SIGTERM, &old_term, NULL);
-    sigaction(SIGHUP, &old_hup, NULL);
+    sigaction(SIGHUP, &old_hup, NULL); sigaction(SIGPIPE, &old_pipe, NULL);
     if (raw) tty_restore(STDIN_FILENO, &old_state);
     if (own_pf) port_forward_manager_free(pf);
+    if (lost) {
+        fprintf(stderr, "[SSH connection lost] SSH connection disconnected.\n");
+        fprintf(stderr, "Closing active port forwarding connections...\n");
+        fprintf(stderr, "Port forwarding stopped.\n");
+        gs_error_set("SSH connection disconnected");
+        fprintf(stderr, "GShell session terminated.\n");
+        return -1;
+    }
     if (rc != 0) return rc;
     /* A real non-zero exit status is still an error, as is a shell exit
      * without any status. */

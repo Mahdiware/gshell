@@ -1796,6 +1796,138 @@ static void test_port_forward_spec(void)
     CHECK(port_forward_parse_spec("1", NULL, &r) != 0, "NULL out parameter accepted");
 }
 
+static int pf_free_port(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
+    socklen_t n = sizeof(a);
+    getsockname(fd, (struct sockaddr *)&a, &n);
+    int port = ntohs(a.sin_port);
+    close(fd);
+    return port;
+}
+
+/* The CLI and the in-session command use this one parser for every form. */
+static void test_port_forward_specs(void)
+{
+    PortForwardSpec s[GS_PF_MAX_LISTENERS];
+    size_t n = 0;
+
+    struct {
+        const char *text;
+        size_t want;
+        int lp[4];
+        int rp[4];
+    } good[] = {
+        { "8000", 1, { 8000 }, { 8000 } },
+        { "3000:8000", 1, { 3000 }, { 8000 } },
+        { "8080:6077,8081:6078", 2, { 8080, 8081 }, { 6077, 6078 } },
+        { "8080:6077, 8081:6078", 2, { 8080, 8081 }, { 6077, 6078 } },
+        { "8080:6077 ,8081:6078", 2, { 8080, 8081 }, { 6077, 6078 } },
+        { "8080:6077 8081:6078", 2, { 8080, 8081 }, { 6077, 6078 } },
+        { "2244,2243,2255", 3, { 2244, 2243, 2255 }, { 2244, 2243, 2255 } },
+        { "2244 2243 2255", 3, { 2244, 2243, 2255 }, { 2244, 2243, 2255 } },
+        { "2244, 8080:6077, 2255 8081:6078", 4,
+          { 2244, 8080, 2255, 8081 }, { 2244, 6077, 2255, 6078 } },
+        { "  65535  ", 1, { 65535 }, { 65535 } },
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        n = 999;
+        CHECK(port_forward_parse_specs(good[i].text, s, GS_PF_MAX_LISTENERS, &n) == 0 &&
+              n == good[i].want, "parse specs \"%s\": n=%zu (%s)", good[i].text, n, gs_error());
+        if (n == good[i].want) {
+            for (size_t j = 0; j < n; j++)
+                CHECK(s[j].local_port == good[i].lp[j] && s[j].remote_port == good[i].rp[j],
+                      "spec %zu of \"%s\": %d:%d", j, good[i].text,
+                      s[j].local_port, s[j].remote_port);
+        }
+    }
+
+    const char *bad[] = {
+        "", " ", "\t", "0", "65536", "abc", "8080:", ":6077", "8080:6077:9000",
+        "8080,,6077", "8080,", ",8080", "8080, ", "8080  ,  ", "8080:0", "1:65536",
+        "8080 8080", "8080,8080", "1:2 1:3", "-1", "80a", "8080;8081"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        n = 999;
+        CHECK(port_forward_parse_specs(bad[i], s, GS_PF_MAX_LISTENERS, &n) != 0 && n == 0,
+              "invalid specs accepted: \"%s\"", bad[i]);
+    }
+
+    /* At the maximum the parser succeeds; one more is rejected up front. */
+    char text[512];
+    size_t off = 0;
+    for (int i = 0; i < GS_PF_MAX_LISTENERS; i++)
+        off += (size_t)snprintf(text + off, sizeof(text) - off, "%s%d", i ? "," : "", 3000 + i);
+    n = 0;
+    CHECK(port_forward_parse_specs(text, s, GS_PF_MAX_LISTENERS, &n) == 0 &&
+          n == GS_PF_MAX_LISTENERS, "maximum listeners: n=%zu (%s)", n, gs_error());
+    off += (size_t)snprintf(text + off, sizeof(text) - off, ",3016");
+    n = 999;
+    CHECK(port_forward_parse_specs(text, s, GS_PF_MAX_LISTENERS, &n) != 0 && n == 0 &&
+          strstr(gs_error(), "too many") != NULL, "over maximum listeners: %s", gs_error());
+    CHECK(port_forward_parse_specs("8000", NULL, GS_PF_MAX_LISTENERS, &n) != 0,
+          "NULL spec array accepted");
+    CHECK(port_forward_parse_specs("8000", s, GS_PF_MAX_LISTENERS, NULL) != 0,
+          "NULL count accepted");
+}
+
+/* add_many() prepares every listener before committing any of them.  A
+ * session pointer is never dereferenced here (no channels exist yet). */
+static void test_port_forward_add_many(void)
+{
+    SSHClient ssh;
+    memset(&ssh, 0, sizeof(ssh));
+    ssh.session = (LIBSSH2_SESSION *)(uintptr_t)0x1;
+    PortForwardManager *pf = port_forward_manager_new(&ssh);
+    CHECK(pf != NULL, "manager for atomic test");
+    if (!pf) return;
+
+    int p1 = pf_free_port(), p2 = pf_free_port(), busy = pf_free_port();
+    CHECK(p1 > 0 && p2 > 0 && busy > 0 && p1 != p2 && p1 != busy && p2 != busy,
+          "atomic test ports");
+    int held = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((unsigned short)busy);
+    CHECK(held >= 0 && bind(held, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+          listen(held, 4) == 0, "hold busy port");
+
+    PortForwardSpec ok[2] = { { p1, 1 }, { p2, 2 } };
+    CHECK(port_forward_add_many(pf, ok, 2) == 0, "atomic add two: %s", gs_error());
+    CHECK(port_forward_count(pf) == 2, "two listeners committed");
+
+    PortForwardSpec dup[2] = { { pf_free_port(), 1 }, { p1, 2 } };
+    CHECK(port_forward_add_many(pf, dup, 2) != 0 && port_forward_count(pf) == 2,
+          "duplicate against active listener rejected atomically");
+    PortForwardSpec in_batch[2] = { { pf_free_port(), 1 }, { pf_free_port(), 1 } };
+    in_batch[1].local_port = in_batch[0].local_port;
+    CHECK(port_forward_add_many(pf, in_batch, 2) != 0 && port_forward_count(pf) == 2,
+          "duplicate inside batch rejected atomically");
+
+    PortForwardManager *fresh = port_forward_manager_new(&ssh);
+    CHECK(fresh != NULL, "fresh manager");
+    if (fresh) {
+        PortForwardSpec partial[2] = { { pf_free_port(), 1 }, { busy, 1 } };
+        CHECK(port_forward_add_many(fresh, partial, 2) != 0 &&
+              strstr(gs_error(), "127.0.0.1") != NULL, "busy port reported: %s", gs_error());
+        CHECK(port_forward_count(fresh) == 0, "no partial listeners after bind failure");
+        port_forward_manager_free(fresh);
+    }
+    CHECK(port_forward_add_many(pf, ok, 2) != 0 && port_forward_count(pf) == 2,
+          "duplicate batch leaves existing forwards intact");
+    port_forward_manager_free(pf);
+    close(held);
+}
+
 int main(void)
 {
     setenv("NO_COLOR", "1", 1);
@@ -1820,6 +1952,8 @@ int main(void)
     test_keep_alive_scheduler();
     test_keep_alive_cli();
     test_port_forward_spec();
+    test_port_forward_specs();
+    test_port_forward_add_many();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

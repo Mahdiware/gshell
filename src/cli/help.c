@@ -31,6 +31,8 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
           "  gshell -k 1h                    # keep the session alive every hour\n"
           "  gshell forward 8000            # forward local 8000 to remote 8000\n"
           "  gshell forward 3000:8000       # forward local 3000 to remote 8000\n"
+          "  gshell forward 8080:6077,8081:6078  # two explicit mappings\n"
+          "  gshell forward 2244 2243 2255  # three identical-port forwards\n"
           "  gshell mahdiware                # connect using an account prefix\n"
           "  gshell run \"git status\"         # run a command in Cloud Shell\n"
           "  gshell status                   # show environment details\n"
@@ -211,14 +213,21 @@ void print_run_help(void)
 
 void print_forward_help(void)
 {
-    fputs("Forward a local port to Cloud Shell and open an interactive session.\n\n"
-          "The listener binds to 127.0.0.1 only and uses the existing authenticated\n"
-          "SSH connection.  Type the same command inside the session to add more\n"
-          "forwards; all of them stop when the session ends.\n\n", stdout);
-    fputs("Usage:\n  gshell forward <local-port>[:<remote-port>] [flags]\n\n", stdout);
+    fputs("Forward local ports to Cloud Shell and open an interactive session.\n\n"
+          "The listeners bind to 127.0.0.1 only and use the existing authenticated\n"
+          "SSH connection.  A single port maps to the same remote port; LOCAL:REMOTE\n"
+          "maps different ports.  Commas and/or whitespace separate several specs.\n"
+          "Type the same command inside the session to add more forwards; all of them\n"
+          "stop when the session ends or the SSH connection is lost.\n\n", stdout);
+    fputs("Usage:\n  gshell forward <spec> [<spec> ...] [flags]\n\n", stdout);
     fputs("Examples:\n"
-          "  gshell forward 8000         # localhost:8000 -> remote:8000\n"
-          "  gshell forward 3000:8000    # localhost:3000 -> remote:8000\n\n", stdout);
+          "  gshell forward 8000                       # localhost:8000 -> remote:8000\n"
+          "  gshell forward 3000:8000                  # localhost:3000 -> remote:8000\n"
+          "  gshell forward 8080:6077,8081:6078        # two explicit mappings\n"
+          "  gshell forward 8080:6077 8081:6078        # same, separated by spaces\n"
+          "  gshell forward 2244,2243,2255             # identical local/remote ports\n"
+          "  gshell forward 2244 2243 2255             # same, separated by spaces\n"
+          "  gshell forward 2244,8080:6077,2255 8081:6078  # mixed mappings\n\n", stdout);
     fputs("Flags:\n  -h, --help   help for forward\n\n", stdout);
     fputs(global_flags, stdout);
 }
