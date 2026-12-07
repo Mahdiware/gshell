@@ -46,13 +46,6 @@ void account_free_emails(char **emails, size_t n)
     free(emails);
 }
 
-const char *account_get_default(void)
-{
-    Accounts *a = accounts_current();
-    if (a->default_email && *a->default_email) return a->default_email;
-    return a->n ? a->items[0] : NULL;
-}
-
 int account_pick(char **out_email)
 {
     Accounts *a = accounts_current();

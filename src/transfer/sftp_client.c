@@ -236,6 +236,7 @@ static char *remote_md5(SFTPClient *s, const char *path)
     LIBSSH2_SFTP_HANDLE *h = sftp_open(s, path, LIBSSH2_FXF_READ, 0);
     if (!h) return NULL;
     void *ctx = gs_md5_new();
+    if (!ctx) { libssh2_sftp_close(h); return NULL; }
     char *result = NULL;
     unsigned char buf[65536];
     for (;;) {

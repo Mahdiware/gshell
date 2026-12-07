@@ -13,6 +13,10 @@ typedef struct {
     libssh2_socket_t sock;
 } SSHClient;
 
+/* True for libssh2 errors that invalidate the whole SSH transport, not just
+ * one channel.  Used by both the interactive loop and local forwarding. */
+int ssh_fatal_error(int err);
+
 int ssh_dial(const ConnectionInfo *info, SSHClient *out);
 void ssh_close(SSHClient *c);
 LIBSSH2_CHANNEL *ssh_new_channel(SSHClient *c);
@@ -32,7 +36,6 @@ int ssh_run_command(SSHClient *c, const char *command, const char *project);
  * and no second SSH connection are involved. */
 int ssh_interactive_ex(SSHClient *c, const char *project,
                        const KeepAliveSettings *keep_alive, int verbose);
-int ssh_interactive(SSHClient *c, const char *project);
 /* Interactive session that owns an already-configured set of local forwards.
  * The manager is borrowed until the session ends; forwarding is driven from
  * the same I/O loop and torn down before ssh_close(). */

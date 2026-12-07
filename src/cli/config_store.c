@@ -225,7 +225,7 @@ int app_config_save(const AppConfig *c)
     return rc;
 }
 
-static int load_keep_alive(KeepAliveSettings *out, int require_valid)
+int config_load_keep_alive_unvalidated(KeepAliveSettings *out)
 {
     if (!out) return -1;
     AppConfig c;
@@ -234,27 +234,10 @@ static int load_keep_alive(KeepAliveSettings *out, int require_valid)
         app_config_free(&c);
         return -1;
     }
-    /* A disabled keep-alive section is never used, so a malformed interval in
-     * it must not prevent an otherwise normal session from starting. */
-    if (require_valid && c.keep_alive.enabled && !c.keep_alive.valid) {
-        gs_error_set("%s", c.keep_alive.error ? c.keep_alive.error : "invalid keep-alive configuration");
-        app_config_free(&c);
-        return -1;
-    }
     *out = c.keep_alive;
     memset(&c.keep_alive, 0, sizeof(c.keep_alive));
     app_config_free(&c);
     return 0;
-}
-
-int config_load_keep_alive(KeepAliveSettings *out)
-{
-    return load_keep_alive(out, 1);
-}
-
-int config_load_keep_alive_unvalidated(KeepAliveSettings *out)
-{
-    return load_keep_alive(out, 0);
 }
 
 int config_load(char **project)
@@ -270,19 +253,4 @@ int config_load(char **project)
     *project = gs_strdup(c.project);
     app_config_free(&c);
     return 0;
-}
-
-int config_save(const char *project)
-{
-    AppConfig c;
-    app_config_init(&c);
-    if (app_config_load(&c) != 0) {
-        app_config_free(&c);
-        return -1;
-    }
-    free(c.project);
-    c.project = gs_strdup(project ? project : "");
-    int rc = app_config_save(&c);
-    app_config_free(&c);
-    return rc;
 }

@@ -134,7 +134,6 @@ static void unknown_command(char *const *args, size_t n)
 
 int cmd_complete(char **args, size_t n, int no_desc)
 {
-    (void)no_desc;
     if (n == 0) {
         gs_error_set("requires at least 1 arg(s), only received 0");
         return -1;

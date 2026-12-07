@@ -8,58 +8,52 @@
 
 static const char b64url_chars[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static const char b64_std_chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-char *gs_b64url_encode(const unsigned char *data, size_t len)
+/* The two encoders differ only in their alphabet and in whether the final
+ * group is padded, so share the conversion itself. */
+static char *b64_encode(const unsigned char *data, size_t len,
+                        const char *alphabet, int padded)
 {
     size_t olen = 4 * ((len + 2) / 3);
     char *out = gs_malloc(olen + 1);
     size_t i = 0, o = 0;
     while (i + 2 < len) {
-        unsigned v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-        out[o++] = b64url_chars[(v >> 18) & 63];
-        out[o++] = b64url_chars[(v >> 12) & 63];
-        out[o++] = b64url_chars[(v >> 6) & 63];
-        out[o++] = b64url_chars[v & 63];
+        unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8) |
+                     (unsigned)data[i + 2];
+        out[o++] = alphabet[(v >> 18) & 63];
+        out[o++] = alphabet[(v >> 12) & 63];
+        out[o++] = alphabet[(v >> 6) & 63];
+        out[o++] = alphabet[v & 63];
         i += 3;
     }
     if (i < len) {
-        unsigned v = data[i] << 16;
+        unsigned v = (unsigned)data[i] << 16;
         int remaining = 1;
-        if (i + 1 < len) { v |= data[i + 1] << 8; remaining = 2; }
-        out[o++] = b64url_chars[(v >> 18) & 63];
-        out[o++] = b64url_chars[(v >> 12) & 63];
-        if (remaining == 2) out[o++] = b64url_chars[(v >> 6) & 63];
+        if (i + 1 < len) { v |= (unsigned)data[i + 1] << 8; remaining = 2; }
+        out[o++] = alphabet[(v >> 18) & 63];
+        out[o++] = alphabet[(v >> 12) & 63];
+        if (remaining == 2) {
+            out[o++] = alphabet[(v >> 6) & 63];
+            if (padded) out[o++] = '=';
+        } else if (padded) {
+            out[o++] = '=';
+            out[o++] = '=';
+        }
     }
     out[o] = '\0';
     return out;
 }
 
+char *gs_b64url_encode(const unsigned char *data, size_t len)
+{
+    return b64_encode(data, len, b64url_chars, 0);
+}
+
 char *gs_b64_encode(const unsigned char *data, size_t len)
 {
-    static const char chars[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    size_t olen = 4 * ((len + 2) / 3);
-    char *out = gs_malloc(olen + 1);
-    size_t i = 0, o = 0;
-    while (i + 2 < len) {
-        unsigned v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-        out[o++] = chars[(v >> 18) & 63];
-        out[o++] = chars[(v >> 12) & 63];
-        out[o++] = chars[(v >> 6) & 63];
-        out[o++] = chars[v & 63];
-        i += 3;
-    }
-    if (i < len) {
-        unsigned v = data[i] << 16;
-        int remaining = 1;
-        if (i + 1 < len) { v |= data[i + 1] << 8; remaining = 2; }
-        out[o++] = chars[(v >> 18) & 63];
-        out[o++] = chars[(v >> 12) & 63];
-        out[o++] = remaining == 2 ? chars[(v >> 6) & 63] : '=';
-        out[o++] = '=';
-    }
-    out[o] = '\0';
-    return out;
+    return b64_encode(data, len, b64_std_chars, 1);
 }
 
 static int b64val(unsigned char c)
@@ -107,6 +101,18 @@ int gs_random_bytes(unsigned char *buf, size_t n)
     return 0;
 }
 
+static char *hex_digest(const unsigned char *digest, unsigned int dlen)
+{
+    static const char digits[] = "0123456789abcdef";
+    char *hex = gs_malloc(dlen * 2 + 1);
+    for (unsigned int i = 0; i < dlen; i++) {
+        hex[i * 2] = digits[digest[i] >> 4];
+        hex[i * 2 + 1] = digits[digest[i] & 15];
+    }
+    hex[dlen * 2] = '\0';
+    return hex;
+}
+
 char *gs_md5_fd(int fd)
 {
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
@@ -131,14 +137,7 @@ char *gs_md5_fd(int fd)
         return NULL;
     }
     EVP_MD_CTX_free(ctx);
-    char *hex = gs_malloc(dlen * 2 + 1);
-    static const char digits[] = "0123456789abcdef";
-    for (unsigned int i = 0; i < dlen; i++) {
-        hex[i * 2] = digits[digest[i] >> 4];
-        hex[i * 2 + 1] = digits[digest[i] & 15];
-    }
-    hex[dlen * 2] = '\0';
-    return hex;
+    return hex_digest(digest, dlen);
 }
 
 void *gs_md5_new(void)
@@ -164,14 +163,7 @@ char *gs_md5_finish(void *c)
     unsigned int dlen = 0;
     if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) { EVP_MD_CTX_free(ctx); return NULL; }
     EVP_MD_CTX_free(ctx);
-    char *hex = gs_malloc(dlen * 2 + 1);
-    static const char digits[] = "0123456789abcdef";
-    for (unsigned int i = 0; i < dlen; i++) {
-        hex[i * 2] = digits[digest[i] >> 4];
-        hex[i * 2 + 1] = digits[digest[i] & 15];
-    }
-    hex[dlen * 2] = '\0';
-    return hex;
+    return hex_digest(digest, dlen);
 }
 
 char *gs_md5_file(const char *path)

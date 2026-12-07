@@ -80,9 +80,4 @@ void keep_alive_poll(KeepAlive *ka);
 /* Cancel any in-flight command and prevent further executions. */
 void keep_alive_stop(KeepAlive *ka);
 
-/* Introspection used by tests and verbose diagnostics. */
-int keep_alive_running(const KeepAlive *ka);
-long long keep_alive_interval(const KeepAlive *ka);
-const char *keep_alive_command(const KeepAlive *ka);
-
 #endif /* GS_KEEP_ALIVE_H */

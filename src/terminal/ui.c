@@ -9,8 +9,6 @@
 #include <time.h>
 #include <unistd.h>
 
-static void fit_columns(const char *src, int max_cols, char *dst, size_t dstsz);
-
 /* Signal-safe progress cleanup.  The handler only uses write(), then restores
  * the default disposition and re-raises so the exit status is unchanged. */
 static volatile sig_atomic_t progress_active;
@@ -93,14 +91,6 @@ static void write_err(UI *u, const char *fmt, ...)
     fflush(stderr);
 }
 
-static const char *paint(UI *u, const char *code, const char *s, int tty)
-{
-    static __thread char buf[128];
-    if (!u->color || !tty) return s;
-    snprintf(buf, sizeof(buf), "\033[%sm%s\033[0m", code, s);
-    return buf;
-}
-
 void ui_printf(UI *u, const char *fmt, ...)
 {
     va_list ap;
@@ -126,7 +116,7 @@ void ui_successf(UI *u, const char *fmt, ...)
     if (u->out_tty) {
         int cols = 80, rows = 24;
         if (tty_size(STDOUT_FILENO, &cols, &rows) == 0 && cols > 0) {
-            fit_columns(plain, cols > 2 ? cols - 1 : 1, shown, sizeof(shown));
+            gs_fit_columns(plain, cols > 2 ? cols - 1 : 1, shown, sizeof(shown));
             line = shown;
         }
     }
@@ -157,28 +147,6 @@ void ui_verbosef(UI *u, const char *fmt, ...)
     if (vasprintf(&msg, fmt, ap) < 0) { va_end(ap); return; }
     va_end(ap);
     write_err(u, "%s\n", msg);
-    free(msg);
-}
-
-void ui_warnf(UI *u, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    char *msg = NULL;
-    if (vasprintf(&msg, fmt, ap) < 0) { va_end(ap); return; }
-    va_end(ap);
-    write_err(u, "%s %s\n", paint(u, "33", "!", u->err_tty), msg);
-    free(msg);
-}
-
-void ui_errorf(UI *u, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    char *msg = NULL;
-    if (vasprintf(&msg, fmt, ap) < 0) { va_end(ap); return; }
-    va_end(ap);
-    write_err(u, "%s %s\n", paint(u, "31", "✗", u->err_tty), msg);
     free(msg);
 }
 
@@ -214,38 +182,6 @@ static double elapsed(const Step *s)
            (double)(now.tv_nsec - s->start.tv_nsec) / 1e9;
 }
 
-/* Truncate to a number of terminal columns, counting UTF-8 characters (not
- * bytes) and appending an ellipsis when text does not fit.  The progress line
- * never wraps, even in a very narrow SSH terminal. */
-static void fit_columns(const char *src, int max_cols, char *dst, size_t dstsz)
-{
-    if (max_cols < 1) max_cols = 1;
-    size_t i = 0, o = 0;
-    int cols = 0;
-    while (src[i]) {
-        unsigned char c = (unsigned char)src[i];
-        size_t len = 1;
-        if (c >= 0xF0) len = 4;
-        else if (c >= 0xE0) len = 3;
-        else if (c >= 0xC0) len = 2;
-        size_t avail = strlen(src + i);
-        if (len > avail) len = 1;
-        if (cols + 1 >= max_cols && src[i + len]) {
-            if (o + 4 < dstsz) {
-                memcpy(dst + o, "\342\200\246", 3);
-                o += 3;
-            }
-            break;
-        }
-        if (o + len + 4 >= dstsz) break;
-        memcpy(dst + o, src + i, len);
-        o += len;
-        i += len;
-        cols++;
-    }
-    dst[o] = '\0';
-}
-
 /* Called with s->mu held.  This and only this function writes the live line. */
 static void render_step(Step *s)
 {
@@ -261,7 +197,7 @@ static void render_step(Step *s)
     if (s->status && *s->status)
         snprintf(raw + n, sizeof(raw) - (size_t)n, " %s", s->status);
 
-    fit_columns(raw, s->cols > 2 ? s->cols - 1 : 1, shown, sizeof(shown));
+    gs_fit_columns(raw, s->cols > 2 ? s->cols - 1 : 1, shown, sizeof(shown));
     write_err(s->ui, "\r\033[K%s", shown);
 }
 
@@ -335,8 +271,6 @@ void ui_step_update(Step *s, const char *status)
     pthread_mutex_unlock(&s->mu);
 }
 
-void ui_step_clear_status(Step *s) { ui_step_update(s, NULL); }
-
 void ui_step_finish(Step *s, int ok, const char *final_label)
 {
     if (!s || !s->active) return;
@@ -356,7 +290,7 @@ void ui_step_finish(Step *s, int ok, const char *final_label)
             char *d = ui_short_duration(elapsed(s));
             char plain[1024], shown[1024];
             snprintf(plain, sizeof(plain), "✓ %s (%s)", final_label, d);
-            fit_columns(plain, s->cols > 2 ? s->cols - 1 : 1, shown, sizeof(shown));
+            gs_fit_columns(plain, s->cols > 2 ? s->cols - 1 : 1, shown, sizeof(shown));
             if (s->ui->color)
                 write_err(s->ui, "\033[32m%s\033[0m\n", shown);
             else
@@ -375,17 +309,6 @@ void ui_step_finish(Step *s, int ok, const char *final_label)
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
-
-void ui_step_done(Step *s)
-{
-    if (!s) return;
-    /* Animated steps keep their familiar final line; static steps only clear
-     * their line so the caller owns the permanent success message. */
-    if (s->spinner) ui_step_finish(s, 1, s->label);
-    else ui_step_finish(s, 1, NULL);
-}
-
-void ui_step_fail(Step *s) { ui_step_finish(s, 0, NULL); }
 
 /* ---------- formatting ---------- */
 char *ui_bytes(long long n)
@@ -418,27 +341,5 @@ char *ui_short_duration(double seconds)
         return gs_strdup(buf);
     }
     snprintf(buf, sizeof(buf), "%ldm%02lds", minutes, sec);
-    return gs_strdup(buf);
-}
-
-char *ui_human_duration(double seconds)
-{
-    char buf[64];
-    if (seconds <= 0) return gs_strdup("expired");
-    if (seconds < 60) return gs_strdup("less than a minute");
-    if (seconds < 3600) {
-        long m = (long)(seconds / 60.0);
-        if (m == 1) return gs_strdup("1 minute");
-        snprintf(buf, sizeof(buf), "%ld minutes", m);
-        return gs_strdup(buf);
-    }
-    if (seconds < 48 * 3600) {
-        long h = (long)(seconds / 3600.0);
-        if (h == 1) return gs_strdup("1 hour");
-        snprintf(buf, sizeof(buf), "%ld hours", h);
-        return gs_strdup(buf);
-    }
-    long d = (long)(seconds / 86400.0);
-    snprintf(buf, sizeof(buf), "%ld days", d);
     return gs_strdup(buf);
 }

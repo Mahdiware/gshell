@@ -301,18 +301,3 @@ void keep_alive_poll(KeepAlive *ka)
         ka_log(ka, msg);
     }
 }
-
-int keep_alive_running(const KeepAlive *ka)
-{
-    return ka && ka->active && ka->ch ? 1 : 0;
-}
-
-long long keep_alive_interval(const KeepAlive *ka)
-{
-    return ka ? ka->interval_ms / 1000LL : 0;
-}
-
-const char *keep_alive_command(const KeepAlive *ka)
-{
-    return ka ? ka->command : NULL;
-}

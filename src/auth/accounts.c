@@ -690,15 +690,16 @@ int accounts_save(const Accounts *a)
     return rc;
 }
 
-/* Write a replacement index to a sibling temporary file.  The caller must
- * rename() it into place only after the credential files are gone. */
-static char *accounts_stage_index(const Accounts *a)
+/* Write data to a fresh, private sibling file (fsynced, mode 0600).  Both
+ * account removal and credential replacement commit by rename()ing the path
+ * returned here, so there is exactly one implementation of the safe staging. */
+static char *stage_private_file(const char *name_template, const char *data)
 {
-    if (accounts_prepare_dir() != 0) return NULL;
+    if (!data) return NULL;
     char *dir = accounts_dir();
     char *tmpl = NULL;
-    if (asprintf(&tmpl, "%s/.accounts.json.tmp.XXXXXX", dir) < 0) {
-        gs_error_set("failed to allocate temporary accounts path");
+    if (asprintf(&tmpl, "%s/%s", dir, name_template) < 0) {
+        gs_error_set("failed to allocate temporary account path");
         free(dir);
         return NULL;
     }
@@ -707,15 +708,13 @@ static char *accounts_stage_index(const Accounts *a)
      * predictable name cannot be pre-created or replaced by another process. */
     int fd = mkstemp(tmpl);
     if (fd < 0) {
-        gs_error_set("failed to create temporary accounts file: %s", strerror(errno));
+        gs_error_set("failed to create temporary account file: %s", strerror(errno));
         free(tmpl);
         return NULL;
     }
-    char *text = accounts_index_json(a);
-    int rc = gs_write_fd_private(fd, text, 0600);
-    free(text);
+    int rc = gs_write_fd_private(fd, data, 0600);
     if (close(fd) != 0 && rc == 0) {
-        gs_error_set("failed to close temporary accounts file: %s", strerror(errno));
+        gs_error_set("failed to close temporary account file: %s", strerror(errno));
         rc = -1;
     }
     if (rc != 0) {
@@ -724,6 +723,17 @@ static char *accounts_stage_index(const Accounts *a)
         return NULL;
     }
     return tmpl;
+}
+
+/* Write a replacement index to a sibling temporary file.  The caller must
+ * rename() it into place only after the credential files are gone. */
+static char *accounts_stage_index(const Accounts *a)
+{
+    if (accounts_prepare_dir() != 0) return NULL;
+    char *text = accounts_index_json(a);
+    char *path = stage_private_file(".accounts.json.tmp.XXXXXX", text);
+    free(text);
+    return path;
 }
 
 Accounts *accounts_current(void)
@@ -816,33 +826,10 @@ int accounts_confirm_replace(UI *u, const char *email)
 static char *stage_token(const Token *tok, const char *email)
 {
     if (accounts_prepare_dir() != 0) return NULL;
-    char *dir = accounts_dir();
-    char *tmpl = NULL;
-    if (asprintf(&tmpl, "%s/.token.tmp.XXXXXX", dir) < 0) {
-        gs_error_set("failed to allocate temporary token path");
-        free(dir);
-        return NULL;
-    }
-    free(dir);
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        gs_error_set("failed to create temporary token file: %s", strerror(errno));
-        free(tmpl);
-        return NULL;
-    }
     char *json = auth_serialize_token(tok, email);
-    int rc = json ? gs_write_fd_private(fd, json, 0600) : -1;
+    char *path = stage_private_file(".token.tmp.XXXXXX", json);
     free(json);
-    if (close(fd) != 0 && rc == 0) {
-        gs_error_set("failed to close temporary token file: %s", strerror(errno));
-        rc = -1;
-    }
-    if (rc != 0) {
-        (void)gs_unlink_regular_file(tmpl);
-        free(tmpl);
-        return NULL;
-    }
-    return tmpl;
+    return path;
 }
 
 int accounts_add(Accounts *a, const Token *tok, const char *email)
@@ -856,7 +843,10 @@ int accounts_add(Accounts *a, const Token *tok, const char *email)
         gs_error_set("account %s is already registered", a->items[idx]);
         return -1;
     }
-    push_email(a, email);
+    if (push_email(a, email) != 0) {
+        gs_error_set("account email is required");
+        return -1;
+    }
     const char *canonical = a->items[a->n - 1];
     if (a->n == 1) a->default_email = gs_strdup(canonical);
     if (write_token(tok, canonical) != 0) {
@@ -886,7 +876,10 @@ int accounts_ensure(Accounts *a, const char *email)
         return -1;
     }
     if (accounts_find_exact(a, email) != GS_ACCOUNTS_NPOS) return 0;
-    push_email(a, email);
+    if (push_email(a, email) != 0) {
+        gs_error_set("account email is required");
+        return -1;
+    }
     if (a->n == 1) a->default_email = gs_strdup(a->items[0]);
     reorder_default(a);
     int rc = accounts_save(a);

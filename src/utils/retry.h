@@ -91,6 +91,9 @@ int gs_retry_run(RetryState *state, GsRetryAttempt attempt, void *attempt_ctx,
                  GsRetryProgress progress, void *progress_ctx,
                  RetryEvent *last_event);
 
+/* Format the shared "retrying in Ns (attempt M)" progress suffix. */
+void gs_retry_status(char *buf, size_t cap, int attempt, long delay_ms);
+
 /* Short, user-facing description of a failure for progress messages. */
 const char *gs_retry_reason(const RetryEvent *event);
 

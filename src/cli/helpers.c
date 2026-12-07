@@ -91,10 +91,8 @@ static void ssh_retry_progress(int attempt, const RetryEvent *event,
 {
     SshProgressCtx *p = ctx;
     if (!p || !p->ui) return;
-    int sec = (int)((delay_ms + 500) / 1000);
-    if (sec < 1) sec = 1;
     char status[128];
-    snprintf(status, sizeof(status), "retrying in %ds (attempt %d)", sec, attempt);
+    gs_retry_status(status, sizeof(status), attempt, delay_ms);
     if (p->step) ui_step_update(p->step, status);
     else if (!p->ui->err_tty) ui_infof(p->ui, "%s - %s", gs_retry_reason(event), status);
 }

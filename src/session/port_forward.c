@@ -55,18 +55,11 @@ struct PortForwardManager {
     int transport_lost;     /* SSH transport failed; tear down on a safe boundary */
 };
 
-static long long pf_now_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
 static void pf_log(int verbose, const char *fmt, ...)
 {
     if (!verbose) return;
     static long long start = -1;
-    long long now = pf_now_ms();
+    long long now = gs_now_ms();
     if (start < 0) start = now;
     va_list ap;
     va_start(ap, fmt);
@@ -218,22 +211,10 @@ static void pf_mark_transport_lost(PortForwardManager *pf)
     if (pf) pf->transport_lost = 1;
 }
 
-/* A socket-send/recv failure means the SSH transport is gone. */
-static int fatal_ssh_error(int err)
-{
-    return err == LIBSSH2_ERROR_SOCKET_NONE ||
-           err == LIBSSH2_ERROR_SOCKET_SEND ||
-           err == LIBSSH2_ERROR_SOCKET_DISCONNECT ||
-           err == LIBSSH2_ERROR_SOCKET_RECV ||
-           err == LIBSSH2_ERROR_SOCKET_TIMEOUT ||
-           err == LIBSSH2_ERROR_TIMEOUT ||
-           err == LIBSSH2_ERROR_BAD_SOCKET;
-}
-
 static int pf_session_fatal(PortForwardManager *pf)
 {
     if (!pf || !pf->ssh || !pf->ssh->session || pf->dead || pf->transport_lost) return 0;
-    return fatal_ssh_error(libssh2_session_last_errno(pf->ssh->session));
+    return ssh_fatal_error(libssh2_session_last_errno(pf->ssh->session));
 }
 
 static void conn_close(PortForwardManager *pf, ForwardListener *l, size_t index)
@@ -284,19 +265,9 @@ void port_forward_manager_free(PortForwardManager *pf)
     free(pf);
 }
 
-int port_forward_is_dead(const PortForwardManager *pf)
-{
-    return pf ? pf->dead : 1;
-}
-
 int port_forward_transport_lost(const PortForwardManager *pf)
 {
     return pf ? pf->transport_lost : 0;
-}
-
-size_t port_forward_count(const PortForwardManager *pf)
-{
-    return pf ? pf->nlisteners : 0;
 }
 
 static int make_listener(int local_port, int remote_port, int *out_fd)
@@ -326,14 +297,6 @@ static int make_listener(int local_port, int remote_port, int *out_fd)
     (void)remote_port;
     *out_fd = fd;
     return 0;
-}
-
-int port_forward_add(PortForwardManager *pf, int local_port, int remote_port)
-{
-    PortForwardSpec spec;
-    spec.local_port = local_port;
-    spec.remote_port = remote_port;
-    return port_forward_add_many(pf, &spec, 1);
 }
 
 /* Prepare and validate everything before changing the manager: a failure
@@ -494,7 +457,7 @@ static void accept_connections(PortForwardManager *pf, ForwardListener *l)
         memset(c, 0, sizeof(*c));
         c->fd = fd;
         c->opening = 1;
-        c->open_start_ms = pf_now_ms();
+        c->open_start_ms = gs_now_ms();
         c->poll_index = -1;
         l->conns[l->nconns++] = c;
     }
@@ -525,7 +488,7 @@ static void write_channel(PortForwardManager *pf, ForwardConn *c, int *closed)
         if (n > 0) { c->out_off += (size_t)n; continue; }
         if (n == LIBSSH2_ERROR_EAGAIN) { pf_wait_socket(pf, 5); return; }
         if (n == 0) return; /* no progress; try again on the next poll */
-        if (pf_session_fatal(pf) || fatal_ssh_error((int)n)) pf_mark_transport_lost(pf);
+        if (pf_session_fatal(pf) || ssh_fatal_error((int)n)) pf_mark_transport_lost(pf);
         *closed = 1;
         return;
     }
@@ -540,7 +503,7 @@ static void write_channel(PortForwardManager *pf, ForwardConn *c, int *closed)
             }
         } while (rc == LIBSSH2_ERROR_EAGAIN && rounds < 32);
         c->eof_sent = 1;
-        if (rc < 0 && rc != LIBSSH2_ERROR_EAGAIN && fatal_ssh_error(rc))
+        if (rc < 0 && rc != LIBSSH2_ERROR_EAGAIN && ssh_fatal_error(rc))
             pf_mark_transport_lost(pf);
     }
 }
@@ -561,7 +524,7 @@ static void pump_channel(PortForwardManager *pf, ForwardConn *c, int *closed)
         if (n == LIBSSH2_ERROR_EAGAIN) break;
         if (n == 0 || libssh2_channel_eof(c->ch)) c->channel_eof = 1;
         if (n < 0) {
-            if (pf_session_fatal(pf) || fatal_ssh_error((int)n)) pf_mark_transport_lost(pf);
+            if (pf_session_fatal(pf) || ssh_fatal_error((int)n)) pf_mark_transport_lost(pf);
             c->channel_eof = 1;
         }
         break;
@@ -598,14 +561,14 @@ static void open_channel(PortForwardManager *pf, ForwardListener *l, ForwardConn
         /* libssh2 queues the open request and needs the socket to be serviced
          * for the queued packet to be flushed. */
         pf_wait_socket(pf, 5);
-        if (pf_now_ms() - c->open_start_ms > GS_PF_OPEN_TIMEOUT_MS) {
+        if (gs_now_ms() - c->open_start_ms > GS_PF_OPEN_TIMEOUT_MS) {
             pf_log(verbose, "channel open timed out for remote port %d", l->remote_port);
             *closed = 1;
         }
         return;
     }
     pf_log(verbose, "channel open failed for remote port %d: %d", l->remote_port, err);
-    if (fatal_ssh_error(err)) pf_mark_transport_lost(pf);
+    if (ssh_fatal_error(err)) pf_mark_transport_lost(pf);
     else *closed = 1; /* remote refused the forward; drop only this connection */
 }
 

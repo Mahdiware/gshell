@@ -40,21 +40,13 @@ int port_forward_parse_specs(const char *text, PortForwardSpec *specs, size_t ca
 PortForwardManager *port_forward_manager_new(SSHClient *c);
 void port_forward_manager_free(PortForwardManager *pf);
 
-/* Start one listener bound to 127.0.0.1 only.  Returns 0 on success; a bad
- * port, a duplicate local port or a bind/listen failure sets gs_error(). */
-int port_forward_add(PortForwardManager *pf, int local_port, int remote_port);
-
 /* Prepare, validate and commit a whole set of listeners atomically.  On any
  * failure no listener is left behind and existing forwards are untouched. */
 int port_forward_add_many(PortForwardManager *pf, const PortForwardSpec *specs,
                           size_t count);
 
-/* Number of active listeners (used for diagnostics and tests). */
-size_t port_forward_count(const PortForwardManager *pf);
-
-/* Shutdown state: dead means resources are gone, transport_lost means the SSH
- * connection failed and the manager tore down all channels/listeners. */
-int port_forward_is_dead(const PortForwardManager *pf);
+/* transport_lost means the SSH connection failed and the manager tore down
+ * all channels and listeners. */
 int port_forward_transport_lost(const PortForwardManager *pf);
 
 /* Called from the interactive I/O loop.  fill_pollfds() registers the

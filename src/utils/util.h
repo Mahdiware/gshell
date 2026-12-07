@@ -37,6 +37,10 @@ int gs_streq(const char *a, const char *b);
 int gs_startswith(const char *s, const char *prefix);
 int gs_endswith(const char *s, const char *suffix);
 char *gs_trim(const char *s);                 /* malloc'd, trims ASCII space */
+char *gs_lower_copy(const char *s);           /* malloc'd ASCII-lowercase copy */
+/* Fit text to a terminal width, counting UTF-8 characters and appending an
+ * ellipsis when it does not fit.  Used by both progress output and the picker. */
+void gs_fit_columns(const char *src, int max_cols, char *dst, size_t dstsz);
 
 /* Case-insensitive, whitespace-tolerant account identity helpers.  Leading
  * and trailing ASCII whitespace is ignored so that a malformed registry entry
@@ -45,12 +49,9 @@ char *gs_trim(const char *s);                 /* malloc'd, trims ASCII space */
 int gs_email_equal(const char *a, const char *b);
 int gs_email_startswith(const char *s, const char *prefix);
 int gs_email_contains(const char *s, const char *needle);
-char *gs_email_key(const char *email);       /* malloc'd lowercase canonical key */
 char *gs_dirname(const char *path);            /* malloc'd, POSIX dirname semantics */
 char *gs_basename(const char *path);           /* malloc'd, POSIX basename semantics */
 char *gs_join_path(const char *a, const char *b); /* malloc'd, '/' separated */
-char *gs_path_relative(const char *base, const char *target);
-char *gs_expand_user(const char *path);        /* leading ~/ expanded via HOME */
 int gs_ensure_dir(const char *path, mode_t mode);
 /* Like gs_ensure_dir(), but refuses a symlink in any existing component. */
 int gs_ensure_dir_nofollow(const char *path, mode_t mode);
@@ -73,9 +74,10 @@ char *gs_shell_quote(const char *s);
 
 /* ---------- HTTP form / URL encoding ---------- */
 char *gs_url_encode(const char *s);      /* application/x-www-form-urlencoded */
-char *gs_url_query_encode(const char *s); /* RFC3986 query component (spaces as %20) */
 
 /* ---------- time ---------- */
+/* Monotonic milliseconds from an arbitrary epoch (0 if the clock fails). */
+long long gs_now_ms(void);
 /* Parse RFC3339 / RFC3339Nano timestamps. */
 time_t gs_parse_rfc3339(const char *s, int *has_value);
 /* Format as UTC RFC3339Nano. */

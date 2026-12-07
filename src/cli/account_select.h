@@ -22,9 +22,6 @@ int account_find_by_email(const char *email, char **out_email);
 size_t account_find_by_prefix(const char *query, char ***out_emails);
 void account_free_emails(char **emails, size_t n);
 
-/* Canonical default account, or NULL when the registry is empty. */
-const char *account_get_default(void);
-
 /* Pick from all accounts: automatic with one, interactive with several,
  * GS_ERR_NO_ACCOUNTS with none. */
 int account_pick(char **out_email);

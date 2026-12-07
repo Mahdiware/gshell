@@ -32,6 +32,7 @@ void gs_retry_state_set_policy(RetryState *state, const RetryPolicy *policy)
 
 GsNetClass gs_net_class_from_curl(int code, const char *error_buffer)
 {
+    (void)error_buffer; /* kept for API stability / future heuristics */
     /* Certificate verification failures are permanent. Never retry them and
      * never disable verification to make them go away. */
     if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE ||
@@ -68,7 +69,6 @@ GsNetClass gs_net_class_from_curl(int code, const char *error_buffer)
     default:
         return GS_NET_PERMANENT;
     }
-    (void)error_buffer; /* kept for API stability / future heuristics */
 }
 
 GsRetryDecision gs_retry_decide(const RetryPolicy *policy, const RetryEvent *event)
@@ -174,6 +174,14 @@ int gs_retry_run(RetryState *state, GsRetryAttempt attempt, void *attempt_ctx,
             remaining -= slice;
         }
     }
+}
+
+void gs_retry_status(char *buf, size_t cap, int attempt, long delay_ms)
+{
+    if (!buf || cap == 0) return;
+    int sec = (int)((delay_ms + 500) / 1000);
+    if (sec < 1) sec = 1;
+    snprintf(buf, cap, "retrying in %ds (attempt %d)", sec, attempt);
 }
 
 const char *gs_retry_reason(const RetryEvent *event)

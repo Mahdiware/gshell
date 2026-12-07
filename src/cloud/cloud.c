@@ -81,11 +81,15 @@ static int refresh_token(CloudClient *c)
     int rc = oauth_refresh(&conf, c->token.refresh_token, &fresh);
     if (rc == 0) {
         Accounts *a = accounts_current();
-        const char *email = (a && a->active_email && *a->active_email) ? a->active_email : c->token.email;
+        /* Own the address before token_free(): it may be the only copy when
+         * no account was explicitly activated in this process. */
+        const char *source = (a && a->active_email && *a->active_email) ? a->active_email : c->token.email;
+        char *email = gs_strdup(source ? source : "");
         token_free(&c->token);
         c->token = fresh;
         memset(&fresh, 0, sizeof(fresh));
         auth_save_token(&c->token, email);
+        free(email);
     } else {
         char *msg = gs_strdup(gs_error());
         if (strstr(msg, "invalid_grant") || strstr(msg, "expired") || strstr(msg, "revoked"))
@@ -142,10 +146,8 @@ static void cloud_retry_progress(int attempt, const RetryEvent *event,
 {
     CloudClient *c = ctx;
     if (!c || !c->ui || c->quiet_retries) return;
-    int sec = (int)((delay_ms + 500) / 1000);
-    if (sec < 1) sec = 1;
     char status[128];
-    snprintf(status, sizeof(status), "retrying in %ds (attempt %d)", sec, attempt);
+    gs_retry_status(status, sizeof(status), attempt, delay_ms);
     if (c->step) {
         ui_step_update(c->step, status);
     } else if (!c->ui->err_tty) {
@@ -184,9 +186,12 @@ static int cloud_http(CloudClient *c, const char *url, const char *method, const
                                               CLOUDSHELL_API_TIMEOUT_SECONDS, &opts, out);
         free(header);
         if (rc != 0) return -1;
-        if (out->status != 401) return 0;
+        /* Keep the final 401 response (including its body) for the caller.
+         * Clearing it here made the caller report "HTTP 0" with a NULL body
+         * after a failed or already-attempted credential refresh. */
+        if (out->status != 401 || auth_try == 1) return 0;
+        if (refresh_token(c) != 0) return 0;
         http_result_free(out);
-        if (auth_try == 1 || refresh_token(c) != 0) return 0; /* caller reports 401 */
     }
     return 0;
 }
@@ -253,8 +258,7 @@ static int check_operation(Operation *op)
         return -1;
     }
     if (*reason) {
-        char *lower = gs_strdup(reason);
-        for (char *p = lower; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+        char *lower = gs_lower_copy(reason);
         gs_error_set("cloud shell operation failed: %s", lower);
         free(lower);
         return -1;
@@ -460,16 +464,14 @@ static int wait_for_running(CloudClient *c, Environment *out)
             break;
         }
         if (strcmp(env.state, "DELETING") == 0 || strcmp(env.state, "STATE_UNSPECIFIED") == 0) {
-            char *lower = gs_strdup(env.state ? env.state : "");
-            for (char *p = lower; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+            char *lower = gs_lower_copy(env.state);
             gs_error_set("cloud shell is unavailable (state: %s)", lower);
             free(lower);
             environment_free(&env);
             break;
         }
         if (time(NULL) > deadline) {
-            char *lower = gs_strdup(env.state ? env.state : "");
-            for (char *p = lower; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+            char *lower = gs_lower_copy(env.state);
             gs_error_set("cloud shell did not start within %d seconds (state: %s)",
                          CLOUDSHELL_STARTUP_TIMEOUT_SECONDS, lower);
             free(lower);

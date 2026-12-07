@@ -27,8 +27,9 @@ static const char *ssh_last_error(LIBSSH2_SESSION *session, const char *fallback
 }
 
 /* libssh2 errors that mean the SSH transport itself is gone (not a channel
- * level refusal).  All channels and forwards on the session are then invalid. */
-static int ssh_fatal_error(int err)
+ * level refusal).  All channels and forwards on the session are then invalid.
+ * Shared with the port-forward manager, which uses the same session. */
+int ssh_fatal_error(int err)
 {
     return err == LIBSSH2_ERROR_SOCKET_NONE ||
            err == LIBSSH2_ERROR_SOCKET_SEND ||
@@ -118,23 +119,16 @@ typedef struct {
     unsigned attempts;
 } EstablishBudget;
 
-static long long ssh_now_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
 static void budget_start(EstablishBudget *b)
 {
-    b->start_ms = ssh_now_ms();
+    b->start_ms = gs_now_ms();
     b->attempts = 0;
 }
 
 static int budget_expired(EstablishBudget *b)
 {
     if (++b->attempts > SSH_ESTABLISH_MAX_ATTEMPTS) return 1;
-    long long now = ssh_now_ms();
+    long long now = gs_now_ms();
     /* Treat a backwards or unavailable clock as "no time elapsed" and let
      * the attempt cap provide the bound instead. */
     if (now <= b->start_ms) return 0;
@@ -164,11 +158,11 @@ void ssh_channel_release(SSHClient *c, LIBSSH2_CHANNEL *ch)
 void ssh_channel_release_dead(SSHClient *c, LIBSSH2_CHANNEL *ch)
 {
     if (!c || !ch || !c->session) return;
-    long long start = ssh_now_ms();
+    long long start = gs_now_ms();
     for (int i = 0; i < 32; i++) {
         int rc = libssh2_channel_free(ch);
         if (rc == 0 || rc != LIBSSH2_ERROR_EAGAIN) return;
-        if (ssh_now_ms() - start > 200) return;
+        if (gs_now_ms() - start > 200) return;
         wait_socket(c);
     }
 }
@@ -662,15 +656,6 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
             return -1;
         }
         if (interactive && pf) port_forward_handle(pf, fds + nfds, pfn, verbose);
-        if (interactive && pf && port_forward_transport_lost(pf)) {
-            /* port_forward_handle() has already released every channel and
-             * listener.  Stop the scheduler before it can open a channel on
-             * the now-invalid session and unwind; interactive_impl() prints
-             * the shutdown messages once for every disconnect path. */
-            // keep_alive_stop(ka);
-            // gs_error_set("SSH port forwarding connection lost");
-            // return -1;
-        }
         /* One non-blocking step of the keep-alive command (if due).  It never
          * waits on the socket alone, so terminal input is not starved. */
         keep_alive_poll(ka);
@@ -725,12 +710,10 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                 }
             }
         }
-        int read_any = 0;
         for (int stream = 0; stream < 2; stream++) {
             for (;;) {
                 ssize_t r = libssh2_channel_read_ex(ch, stream, (char *)buf, sizeof(buf));
                 if (r > 0) {
-                    read_any = 1;
                     scan_output(&scan, c, ch, (const char *)buf, (size_t)r);
                     size_t off = 0;
                     int fd = stream == 0 ? STDOUT_FILENO : STDERR_FILENO;
@@ -826,7 +809,6 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                 libssh2_channel_request_pty_size(ch, cols, rows);
             }
         }
-        (void)read_any;
     }
     /* Drain anything buffered after EOF. */
     for (int stream = 0; stream < 2; stream++) {
@@ -995,7 +977,7 @@ static void ka_channel_free(void *ctx, void *ch)
 static long long ka_now_ms(void *ctx)
 {
     (void)ctx;
-    return ssh_now_ms();
+    return gs_now_ms();
 }
 
 static void ka_log(void *ctx, const char *msg)
@@ -1155,9 +1137,4 @@ int ssh_forward_interactive(SSHClient *c, const char *project,
                             PortForwardManager *pf)
 {
     return interactive_impl(c, project, settings, verbose, pf);
-}
-
-int ssh_interactive(SSHClient *c, const char *project)
-{
-    return ssh_interactive_ex(c, project, NULL, 0);
 }

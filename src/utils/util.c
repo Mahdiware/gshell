@@ -188,6 +188,38 @@ int gs_endswith(const char *s, const char *suffix)
     return n >= m && strcmp(s + n - m, suffix) == 0;
 }
 
+/* Fit a line to a number of terminal columns, counting UTF-8 characters
+ * rather than bytes so non-ASCII text is never cut in the middle.  A trailing
+ * ellipsis is appended when the text does not fit. */
+void gs_fit_columns(const char *src, int max_cols, char *dst, size_t dstsz)
+{
+    if (max_cols < 1) max_cols = 1;
+    size_t i = 0, o = 0;
+    int cols = 0;
+    while (src[i]) {
+        unsigned char c = (unsigned char)src[i];
+        size_t len = 1;
+        if (c >= 0xF0) len = 4;
+        else if (c >= 0xE0) len = 3;
+        else if (c >= 0xC0) len = 2;
+        size_t avail = strlen(src + i);
+        if (len > avail) len = 1;
+        if (cols + 1 >= max_cols && src[i + len]) {
+            if (o + 4 < dstsz) {
+                memcpy(dst + o, "\342\200\246", 3);
+                o += 3;
+            }
+            break;
+        }
+        if (o + len + 4 >= dstsz) break;
+        memcpy(dst + o, src + i, len);
+        o += len;
+        i += len;
+        cols++;
+    }
+    dst[o] = '\0';
+}
+
 char *gs_trim(const char *s)
 {
     if (!s) return NULL;
@@ -264,16 +296,6 @@ int gs_email_contains(const char *s, const char *needle)
     return 0;
 }
 
-char *gs_email_key(const char *email)
-{
-    email = email_trim_begin(email);
-    size_t n = email_trim_len(email);
-    char *key = gs_malloc(n + 1);
-    for (size_t i = 0; i < n; i++) key[i] = (char)tolower((unsigned char)email[i]);
-    key[n] = '\0';
-    return key;
-}
-
 char *gs_dirname(const char *path)
 {
     if (!path || !*path) return gs_strdup(".");
@@ -320,64 +342,6 @@ char *gs_join_path(const char *a, const char *b)
     memcpy(out, a, alen);
     memcpy(out + alen, b, blen + 1);
     return out;
-}
-
-/* Compute filepath.Rel(base, target) for cleaned, slash-separated paths. */
-char *gs_path_relative(const char *base, const char *target)
-{
-    StrVec bp = {0}, tp = {0};
-    sv_init(&bp); sv_init(&tp);
-    const char *p = base;
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *e = strchr(p, '/');
-        size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (!(n == 1 && p[0] == '.')) {
-            char *part = gs_strndup(p, n);
-            sv_push_owned(&bp, part);
-        }
-        p = e ? e + 1 : p + n;
-    }
-    p = target;
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *e = strchr(p, '/');
-        size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (!(n == 1 && strncmp(p, ".", 1) == 0)) {
-            char *part = gs_strndup(p, n);
-            sv_push_owned(&tp, part);
-        }
-        p = e ? e + 1 : p + n;
-    }
-    size_t common = 0;
-    while (common < bp.n && common < tp.n && strcmp(bp.items[common], tp.items[common]) == 0) common++;
-    Str out;
-    str_init(&out);
-    for (size_t i = common; i < bp.n; i++) {
-        if (out.len) str_append(&out, "/");
-        str_append(&out, "..");
-    }
-    for (size_t i = common; i < tp.n; i++) {
-        if (out.len) str_append(&out, "/");
-        str_append(&out, tp.items[i]);
-    }
-    if (!out.len) str_append(&out, ".");
-    sv_free(&bp); sv_free(&tp);
-    return str_take(&out);
-}
-
-char *gs_expand_user(const char *path)
-{
-    if (!path) return NULL;
-    if (strcmp(path, "~") == 0 || strcmp(path, "~/") == 0) return gs_strdup("");
-    if (gs_startswith(path, "~/")) {
-        const char *home = getenv("HOME");
-        if (!home) home = "";
-        return gs_join_path(home, path + 2);
-    }
-    return gs_strdup(path);
 }
 
 int gs_ensure_dir(const char *path, mode_t mode)
@@ -622,7 +586,20 @@ char *gs_shell_quote(const char *s)
     return str_take(&out);
 }
 
+/* ASCII-lowercase copy, used to normalise server-provided state names in
+ * user-facing errors without modifying the original string. */
+char *gs_lower_copy(const char *s)
+{
+    char *out = gs_strdup(s ? s : "");
+    for (char *p = out; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') *p += 32;
+    }
+    return out;
+}
+
 /* ---------- encoding ---------- */
+/* application/x-www-form-urlencoded: unreserved bytes pass through, spaces
+ * become '+', everything else is percent-encoded. */
 char *gs_url_encode(const char *s)
 {
     Str out;
@@ -642,24 +619,28 @@ char *gs_url_encode(const char *s)
     return str_take(&out);
 }
 
-char *gs_url_query_encode(const char *s)
+/* ---------- time ---------- */
+/* Monotonic clock in milliseconds, used by the interactive I/O loops and by
+ * the keep-alive scheduler.  Returns 0 if the clock is unavailable. */
+long long gs_now_ms(void)
 {
-    Str out;
-    str_init(&out);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-            (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
-            str_appendn(&out, (const char *)p, 1);
-        } else {
-            char esc[4];
-            snprintf(esc, sizeof(esc), "%%%02X", *p);
-            str_append(&out, esc);
-        }
-    }
-    return str_take(&out);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-/* ---------- time ---------- */
+/* RFC3339Nano fractional part, with trailing zeros removed.  A zero or
+ * missing fraction yields an empty string so no stray '.' is emitted. */
+static char *format_fraction(long nanos)
+{
+    if (nanos <= 0) return gs_strdup("");
+    char frac[64];
+    snprintf(frac, sizeof(frac), ".%09ld", nanos);
+    char *p = frac + strlen(frac) - 1;
+    while (p > frac && *p == '0') p--;
+    if (*p == '0') return gs_strdup("");
+    return gs_strndup(frac, (size_t)(p - frac) + 1);
+}
 time_t gs_parse_rfc3339(const char *s, int *has_value)
 {
     if (has_value) *has_value = 0;
@@ -704,20 +685,14 @@ char *gs_format_rfc3339(time_t t, long nanos)
     gmtime_r(&t, &tm);
     char buf[128];
     size_t n = strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm);
-    if (nanos > 0) {
-        char frac[64];
-        snprintf(frac, sizeof(frac), ".%09ld", nanos);
-        char *p = frac + strlen(frac) - 1;
-        while (p > frac && *p == '0') p--;
-        if (*p != '0') {
-            size_t flen = (size_t)(p - frac) + 1;
-            if (n + flen < sizeof(buf)) {
-                memcpy(buf + n, frac, flen);
-                n += flen;
-                buf[n] = '\0';
-            }
-        }
+    char *frac = format_fraction(nanos);
+    size_t flen = strlen(frac);
+    if (n + flen < sizeof(buf)) {
+        memcpy(buf + n, frac, flen);
+        n += flen;
+        buf[n] = '\0';
     }
+    free(frac);
     strcat(buf, "Z");
     return gs_strdup(buf);
 }
@@ -730,18 +705,14 @@ char *gs_format_token_time(time_t t, long nanos)
     localtime_r(&t, &tm);
     char buf[160];
     size_t n = strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm);
-    if (nanos > 0) {
-        char frac[64];
-        snprintf(frac, sizeof(frac), ".%09ld", nanos);
-        char *p = frac + strlen(frac) - 1;
-        while (p > frac && *p == '0') p--;
-        size_t flen = (size_t)(p - frac) + 1;
-        if (n + flen + 8 < sizeof(buf)) {
-            memcpy(buf + n, frac, flen);
-            n += flen;
-            buf[n] = '\0';
-        }
+    char *frac = format_fraction(nanos);
+    size_t flen = strlen(frac);
+    if (n + flen + 8 < sizeof(buf)) {
+        memcpy(buf + n, frac, flen);
+        n += flen;
+        buf[n] = '\0';
     }
+    free(frac);
     long off = tm.tm_gmtoff;
     if (off == 0) {
         strcat(buf, "Z");

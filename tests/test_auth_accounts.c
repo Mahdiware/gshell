@@ -553,6 +553,45 @@ static void test_null_pointers_and_repeat(void)
     }
 }
 
+static void test_blank_account_email(void)
+{
+    init_config("blank_email");
+    Accounts a;
+    accounts_init(&a);
+    Token tok = test_token("blank@example.com");
+    /* A whitespace-only address has no canonical spelling: it must be
+     * rejected before writing any credential or index entry. */
+    CHECK(accounts_add(&a, &tok, "   ") == -1, "blank email was registered");
+    CHECK(a.n == 0, "blank email changed the registry");
+    CHECK(accounts_ensure(&a, "\t ") == -1, "blank email was ensured");
+    CHECK(a.n == 0, "blank ensure changed the registry");
+    accounts_free(&a);
+    token_free(&tok);
+}
+
+static void test_cloud_401_preserved(void)
+{
+    init_config("cloud_401");
+    Accounts *a = accounts_current();
+    Token tok = test_token("cloud@example.com");
+    CHECK(accounts_add(a, &tok, "cloud@example.com") == 0, "add: %s", gs_error());
+    CHECK(accounts_set_active(a, "cloud@example.com") == 0, "set active: %s", gs_error());
+
+    CloudClient c;
+    CHECK(cloud_client_init(&c) == 0, "cloud client init: %s", gs_error());
+    /* Both the API call and the automatic refresh answer 401.  The caller
+     * must still see the real status and body, not "HTTP 0" with no body. */
+    mock_http(0, 401, "{\"error\":\"invalid_token\"}");
+    Environment env;
+    memset(&env, 0, sizeof(env));
+    CHECK(cloud_get_environment(&c, &env) != 0, "401 was treated as success");
+    CHECK(error_has("failed to get environment (401)"),
+          "401 status was lost: %s", gs_error());
+    CHECK(error_has("invalid_token"), "401 body was lost: %s", gs_error());
+    cloud_client_free(&c);
+    token_free(&tok);
+}
+
 static void test_global_store_removal(void)
 {
     init_config("global_store");
@@ -1031,6 +1070,84 @@ static void expect_duration(double seconds, const char *want)
     free(got);
 }
 
+static void test_progress_helpers(void)
+{
+    char buf[128];
+    gs_retry_status(buf, sizeof(buf), 2, 100);
+    CHECK(gs_streq(buf, "retrying in 1s (attempt 2)"), "retry status: '%s'", buf);
+    gs_retry_status(buf, sizeof(buf), 3, 1600);
+    CHECK(gs_streq(buf, "retrying in 2s (attempt 3)"), "retry status: '%s'", buf);
+
+    char fitted[32];
+    gs_fit_columns("abcd", 2, fitted, sizeof(fitted));
+    CHECK(gs_streq(fitted, "a\342\200\246"), "ASCII truncation: '%s'", fitted);
+    /* Truncation counts characters, not bytes, for UTF-8 text. */
+    gs_fit_columns("\303\251\303\251\303\251", 2, fitted, sizeof(fitted));
+    CHECK(gs_streq(fitted, "\303\251\342\200\246"), "UTF-8 truncation: '%s'", fitted);
+}
+
+static void test_rfc3339_formatting(void)
+{
+    char *utc = gs_format_rfc3339(0, 0);
+    CHECK(gs_streq(utc, "1970-01-01T00:00:00Z"), "RFC3339 epoch: '%s'", utc);
+    free(utc);
+
+    utc = gs_format_rfc3339(0, 120000000L);
+    CHECK(gs_streq(utc, "1970-01-01T00:00:00.12Z"), "RFC3339 fraction: '%s'", utc);
+    free(utc);
+
+    /* A zero nanosecond value must not leave a stray dot before the zone. */
+    char *local = gs_format_token_time(0, 0);
+    CHECK(local && strchr(local, '.') == NULL,
+          "zero fraction emitted a stray dot: '%s'", local);
+    free(local);
+
+    local = gs_format_token_time(0, 120000000L);
+    CHECK(local && strstr(local, ".12") != NULL,
+          "token fraction was trimmed incorrectly: '%s'", local);
+    free(local);
+}
+
+static void test_base64_variants(void)
+{
+    static const struct {
+        const char *plain;
+        const char *url;
+        const char *std;
+    } cases[] = {
+        { "", "", "" },
+        { "f", "Zg", "Zg==" },
+        { "fo", "Zm8", "Zm8=" },
+        { "foo", "Zm9v", "Zm9v" },
+        { "foob", "Zm9vYg", "Zm9vYg==" },
+        { "fooba", "Zm9vYmE", "Zm9vYmE=" },
+        { "foobar", "Zm9vYmFy", "Zm9vYmFy" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const unsigned char *data = (const unsigned char *)cases[i].plain;
+        size_t len = strlen(cases[i].plain);
+        char *url = gs_b64url_encode(data, len);
+        char *std = gs_b64_encode(data, len);
+        CHECK(gs_streq(url, cases[i].url), "base64url len %zu: got '%s'", len, url);
+        CHECK(gs_streq(std, cases[i].std), "base64 len %zu: got '%s'", len, std);
+        unsigned char *decoded = NULL;
+        size_t decoded_len = 0;
+        CHECK(gs_b64url_decode(url, &decoded, &decoded_len) == 0 &&
+              decoded_len == len && (len == 0 || memcmp(decoded, data, len) == 0),
+              "base64url round trip len %zu failed", len);
+        free(decoded);
+        free(url);
+        free(std);
+    }
+    /* The URL-safe alphabet must survive decoding of padded input too. */
+    unsigned char *decoded = NULL;
+    size_t decoded_len = 0;
+    CHECK(gs_b64url_decode("Zm9vYmE=", &decoded, &decoded_len) == 0 &&
+          decoded_len == 5 && memcmp(decoded, "fooba", 5) == 0,
+          "padded base64url decode failed");
+    free(decoded);
+}
+
 static void test_duration_formatting(void)
 {
     expect_duration(0.0, "Less than a second");
@@ -1061,6 +1178,8 @@ int main(void)
     test_token_edge_cases();
     test_auth_get_token_refresh();
     test_symlink_safety();
+    test_blank_account_email();
+    test_cloud_401_preserved();
     test_global_store_removal();
     test_commit_failures();
     test_parent_symlink_refusal();
@@ -1072,6 +1191,9 @@ int main(void)
     test_cmd_replace_persistence_failure();
     test_cmd_replace_success();
     test_cmd_replace_declined();
+    test_progress_helpers();
+    test_rfc3339_formatting();
+    test_base64_variants();
     test_duration_formatting();
 
     printf("gshell unit tests: %d checks, %d failed\n", checks_run, checks_failed);
