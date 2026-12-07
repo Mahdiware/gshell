@@ -18,11 +18,11 @@ typedef struct {
 void token_init(Token *t);
 void token_free(Token *t);
 
-/* ~/.config/gshell/credentials.json (or $XDG_CONFIG_HOME/gshell/...). */
+/* ~/.config/gshell/... (or $XDG_CONFIG_HOME/gshell/...). */
 char *auth_config_root(void);
-char *auth_credentials_path(void);
 char *auth_config_path(void);
 /* Returns GS_ERR_NO_CREDENTIALS when the file does not exist. */
+int token_from_email(Token *tok, char **email);
 int auth_load_credentials(Token *tok, char **email);
 int auth_load_token(Token *tok);
 int auth_email(char **email);

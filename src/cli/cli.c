@@ -19,7 +19,6 @@ typedef enum {
     CMD_ROOT = 0,
     CMD_ACCOUNTS, CMD_ACCOUNTS_ADD, CMD_ACCOUNTS_LIST,
     CMD_ACCOUNTS_DEFAULT, CMD_ACCOUNTS_REMOVE,
-    CMD_AUTH, CMD_AUTH_LOGIN, CMD_AUTH_LOGOUT, CMD_AUTH_STATUS,
     CMD_CONFIG, CMD_CONFIG_SET, CMD_CONFIG_SHOW,
     CMD_CP, CMD_RUN, CMD_STATUS, CMD_MOUNT, CMD_FORWARD,
     CMD_COMPLETION, CMD_COMPLETION_BASH, CMD_COMPLETION_ZSH,
@@ -89,7 +88,6 @@ static CmdId find_next(CmdId cur, const char *name)
 {
     if (cur == CMD_ROOT) {
         if (strcmp(name, "accounts") == 0) return CMD_ACCOUNTS;
-        if (strcmp(name, "auth") == 0) return CMD_AUTH;
         if (strcmp(name, "config") == 0) return CMD_CONFIG;
         if (strcmp(name, "cp") == 0) return CMD_CP;
         if (strcmp(name, "run") == 0) return CMD_RUN;
@@ -105,10 +103,6 @@ static CmdId find_next(CmdId cur, const char *name)
         if (strcmp(name, "list") == 0) return CMD_ACCOUNTS_LIST;
         if (strcmp(name, "default") == 0) return CMD_ACCOUNTS_DEFAULT;
         if (strcmp(name, "remove") == 0) return CMD_ACCOUNTS_REMOVE;
-    } else if (cur == CMD_AUTH) {
-        if (strcmp(name, "login") == 0) return CMD_AUTH_LOGIN;
-        if (strcmp(name, "logout") == 0) return CMD_AUTH_LOGOUT;
-        if (strcmp(name, "status") == 0) return CMD_AUTH_STATUS;
     } else if (cur == CMD_CONFIG) {
         if (strcmp(name, "set") == 0) return CMD_CONFIG_SET;
         if (strcmp(name, "show") == 0) return CMD_CONFIG_SHOW;
@@ -356,10 +350,6 @@ static void print_help_for(CmdId cmd)
     case CMD_ACCOUNTS_LIST: print_accounts_sub_help("list"); return;
     case CMD_ACCOUNTS_DEFAULT: print_accounts_sub_help("default"); return;
     case CMD_ACCOUNTS_REMOVE: print_accounts_sub_help("remove"); return;
-    case CMD_AUTH: print_auth_help(); return;
-    case CMD_AUTH_LOGIN: print_auth_sub_help("login"); return;
-    case CMD_AUTH_LOGOUT: print_auth_sub_help("logout"); return;
-    case CMD_AUTH_STATUS: print_auth_sub_help("status"); return;
     case CMD_CONFIG: print_config_help(); return;
     case CMD_CONFIG_SET: print_config_set_help(); return;
     case CMD_CONFIG_SHOW: print_config_show_help(); return;
@@ -393,14 +383,6 @@ static int handle_help(Parsed *p)
             strcmp(b, "default") == 0 || strcmp(b, "remove") == 0)
             print_accounts_sub_help(b);
         else print_accounts_help();
-        return 0;
-    }
-    if (strcmp(topic, "auth") == 0) {
-        if (na < 2) { print_auth_help(); return 0; }
-        const char *b = a[1];
-        if (strcmp(b, "login") == 0 || strcmp(b, "logout") == 0 || strcmp(b, "status") == 0)
-            print_auth_sub_help(b);
-        else print_auth_help();
         return 0;
     }
     if (strcmp(topic, "config") == 0) {
@@ -554,10 +536,6 @@ static int dispatch(CmdId cmd, Parsed *p)
             return -1;
         }
         return cmd_accounts_remove(p->pos[0]);
-    case CMD_AUTH: print_auth_help(); return 0;
-    case CMD_AUTH_LOGIN: return cmd_auth_login();
-    case CMD_AUTH_LOGOUT: return cmd_auth_logout();
-    case CMD_AUTH_STATUS: return cmd_auth_status();
     case CMD_CONFIG: print_config_help(); return 0;
     case CMD_CONFIG_SET:
         if (p->npos != 2) {

@@ -5,7 +5,7 @@
 #include "account_select.h"
 
 #include "../auth/accounts.h"
-#include "../auth/oauth.h"
+#include "../auth/accounts.h"
 #include "../utils/util.h"
 
 int cmd_accounts_list(void)

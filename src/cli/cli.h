@@ -20,9 +20,7 @@ typedef struct {
 extern CliContext cli_ctx;
 
 /* Command implementations; all return 0 on success, -1 (or GS_ERR_*) on error. */
-int cmd_auth_login(void);
 int cmd_auth_logout(void);
-int cmd_auth_status(void);
 int cmd_accounts_add(const char *hint);
 int cmd_accounts_list(void);
 int cmd_accounts_default(const char *query);
@@ -53,8 +51,6 @@ void report_transfer(const Result *res, int dry_run);
 void print_root_help(int include_help_flag);
 void print_root_help_to(FILE *out, int include_help_flag);
 void print_root_help_error_to(FILE *out);
-void print_auth_help(void);
-void print_auth_sub_help(const char *name);
 void print_accounts_help(void);
 void print_accounts_sub_help(const char *name);
 void print_config_help(void);

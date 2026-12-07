@@ -70,30 +70,6 @@ void print_root_help(int include_help_flag)
     print_root_help_to(stdout, include_help_flag);
 }
 
-void print_auth_help(void)
-{
-    fputs("Manage Google authentication credentials\n\n", stdout);
-    fputs("Usage:\n  gshell auth [command]\n\n", stdout);
-    fputs("Available Commands:\n"
-          "  login       Log in to your Google account\n"
-          "  logout      Log out and remove saved credentials\n"
-          "  status      View current authentication state\n\n", stdout);
-    fputs("Flags:\n  -h, --help   help for auth\n\n", stdout);
-    fputs(global_flags, stdout);
-    fputs("\nUse \"gshell auth [command] --help\" for more information about a command.\n", stdout);
-}
-
-void print_auth_sub_help(const char *name)
-{
-    const char *desc = NULL;
-    if (strcmp(name, "login") == 0) desc = "Log in to your Google account";
-    else if (strcmp(name, "logout") == 0) desc = "Log out and remove saved credentials";
-    else desc = "View current authentication state";
-    fprintf(stdout, "%s\n\n", desc);
-    fprintf(stdout, "Usage:\n  gshell auth %s [flags]\n\nFlags:\n  -h, --help   help for %s\n\n", name, name);
-    fputs(global_flags, stdout);
-}
-
 void print_accounts_help(void)
 {
     fputs("Manage Google Cloud Shell accounts.\n\n"

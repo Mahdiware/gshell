@@ -1,7 +1,7 @@
 #ifndef GS_CLOUD_H
 #define GS_CLOUD_H
 
-#include "../auth/oauth.h"
+#include "../auth/accounts.h"
 #include "../terminal/ui.h"
 #include "../utils/retry.h"
 #include "../utils/util.h"

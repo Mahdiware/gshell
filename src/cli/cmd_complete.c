@@ -29,7 +29,6 @@ static const Candidate accounts_cmds[] = {
 static const Candidate auth_cmds[] = {
     { "login", NULL, "Log in to your Google account" },
     { "logout", NULL, "Log out and remove saved credentials" },
-    { "status", NULL, "View current authentication state" },
 };
 
 static const Candidate config_cmds[] = {

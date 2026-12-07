@@ -1,6 +1,6 @@
 #include "cli.h"
 
-#include "../auth/oauth.h"
+#include "../auth/accounts.h"
 #include "../cloud/cloud.h"
 
 static const char *display_state(const char *state)

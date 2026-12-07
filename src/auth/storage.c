@@ -35,14 +35,6 @@ char *auth_config_root(void)
     return dir;
 }
 
-char *auth_credentials_path(void)
-{
-    char *dir = auth_config_root();
-    char *path = gs_join_path(dir, "credentials.json");
-    free(dir);
-    return path;
-}
-
 char *auth_config_path(void)
 {
     char *dir = auth_config_root();
@@ -125,18 +117,9 @@ int auth_token_from_json(Token *t, const char *body)
     return 0;
 }
 
-int auth_load_credentials(Token *tok, char **email)
+int token_from_email(Token *tok, char **email)
 {
-    Accounts *a = accounts_current();
-    if (a->load_err == GS_ERR_NO_CREDENTIALS || a->n == 0) {
-        gs_error_set("not authenticated");
-        return GS_ERR_NO_CREDENTIALS;
-    }
-    if (a->load_err != 0) return -1;
-
-    const char *account = a->active_email ? a->active_email :
-                          (a->default_email ? a->default_email : a->items[0]);
-    char *path = accounts_token_path(account);
+    char *path = accounts_token_path(email);
     FILE *f = fopen(path, "rb");
     if (!f) {
         int err = errno;
@@ -177,12 +160,26 @@ int auth_load_credentials(Token *tok, char **email)
     tok->expires_in = json_get_ll(j, "expires_in", 0);
     v = json_get_str(j, "expiry", NULL);
     if (v) auth_parse_expiry(tok, v);
-    /* The registry's email is authoritative: complete addresses, not the
-     * possibly absent JSON field, identify an account. */
-    if (email) *email = gs_strdup(account);
-    tok->email = gs_strdup(account);
+
+    tok->email = gs_strdup(email);
     json_free(j);
     return 0;
+}
+
+int auth_load_credentials(Token *tok, char **email)
+{
+    Accounts *a = accounts_current();
+    if (a->load_err == GS_ERR_NO_CREDENTIALS || a->n == 0) {
+        gs_error_set("not authenticated");
+        return GS_ERR_NO_CREDENTIALS;
+    }
+    if (a->load_err != 0) return -1;
+
+    const char *account = a->active_email ? a->active_email :
+                          (a->default_email ? a->default_email : a->items[0]);
+    if (email) *email = gs_strdup(account);
+    return token_from_email(tok, account);
+    
 }
 
 int auth_load_token(Token *tok) { return auth_load_credentials(tok, NULL); }
