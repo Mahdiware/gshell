@@ -50,22 +50,58 @@ static int wait_socket_fd(int fd, short events)
     pfd.fd = fd;
     pfd.events = events;
     pfd.revents = 0;
+
     int rc = poll(&pfd, 1, 100);
-    if (rc < 0 && errno == EINTR) return 0;
-    return 0;
+
+    if (rc < 0) {
+        if (errno == EINTR)
+            return 0;
+
+        return -1;
+    }
+
+    if (rc == 0)
+        return 0;
+
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        int sock_error = 0;
+        socklen_t len = sizeof(sock_error);
+
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                       &sock_error, &len) == 0 && sock_error != 0) {
+            errno = sock_error;
+        } else if (pfd.revents & POLLNVAL) {
+            errno = EBADF;
+        } else {
+            errno = ECONNRESET;
+        }
+
+        return -1;
+    }
+
+    return 1;
 }
 
-/* Waiting for POLLOUT on an already-writable socket returns immediately and
- * turns an EAGAIN retry loop into a busy spin.  libssh2 tells us which
- * direction it is actually blocked on, so wait only for that. */
 static int wait_socket(SSHClient *c)
 {
-    if (!c || !c->session) return 0;
+    if (!c || !c->session || c->sock < 0) {
+        errno = EBADF;
+        return -1;
+    }
+
     int dir = libssh2_session_block_directions(c->session);
     short events = 0;
-    if (dir & LIBSSH2_SESSION_BLOCK_INBOUND) events |= POLLIN;
-    if (dir & LIBSSH2_SESSION_BLOCK_OUTBOUND) events |= POLLOUT;
-    if (!events) events = POLLIN | POLLOUT;
+
+    if (dir & LIBSSH2_SESSION_BLOCK_INBOUND)
+        events |= POLLIN;
+
+    if (dir & LIBSSH2_SESSION_BLOCK_OUTBOUND)
+        events |= POLLOUT;
+
+    /*
+     * Avoid waiting for POLLOUT when libssh2 has not specified
+     * a direction: an already-writable socket could cause busy spinning.
+     */
     return wait_socket_fd((int)c->sock, events);
 }
 
@@ -369,7 +405,7 @@ static int write_channel_bytes(SSHClient *c, LIBSSH2_CHANNEL *ch,
         if (w > 0) { off += (size_t)w; continue; }
         if (w == LIBSSH2_ERROR_EAGAIN) {
             if (session_transport_failed(c->session) || budget_expired(&b)) {
-                gs_error_set("SSH connection disconnected");
+                gs_error_set("SSH connection lost while waiting to write channel data");
                 return -1;
             }
             wait_socket(c);
@@ -601,7 +637,7 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
         if (!s || session_transport_failed(s)) {
             /* A dead SSH transport invalidates the shell channel as well as
              * every forwarding channel; leave the loop before touching it. */
-            gs_error_set("SSH connection disconnected");
+            gs_error_set("SSH shell connection lost");
             keep_alive_stop(ka);
             return -1;
         }
@@ -631,9 +667,9 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
              * listener.  Stop the scheduler before it can open a channel on
              * the now-invalid session and unwind; interactive_impl() prints
              * the shutdown messages once for every disconnect path. */
-            keep_alive_stop(ka);
-            gs_error_set("SSH connection disconnected");
-            return -1;
+            // keep_alive_stop(ka);
+            // gs_error_set("SSH port forwarding connection lost");
+            // return -1;
         }
         /* One non-blocking step of the keep-alive command (if due).  It never
          * waits on the socket alone, so terminal input is not starved. */
@@ -655,7 +691,7 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                         if (w > 0) { off += (size_t)w; continue; }
                         if (w == LIBSSH2_ERROR_EAGAIN) {
                             if (session_transport_failed(s) || budget_expired(&wb)) {
-                                gs_error_set("SSH connection disconnected");
+                                gs_error_set("SSH shell write interrupted");
                                 keep_alive_stop(ka);
                                 return -1;
                             }
@@ -708,7 +744,7 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                 }
                 if (r == LIBSSH2_ERROR_EAGAIN) {
                     if (session_transport_failed(s)) {
-                        gs_error_set("SSH connection disconnected");
+                        gs_error_set("SSH connection lost while waiting for data");
                         keep_alive_stop(ka);
                         return -1;
                     }
@@ -716,9 +752,69 @@ static int pump(LIBSSH2_CHANNEL *ch, SSHClient *c, int interactive, KeepAlive *k
                     break;
                 }
                 if (r < 0 && session_transport_failed(s)) {
-                    gs_error_set("SSH connection disconnected");
-                    keep_alive_stop(ka);
-                    return -1;
+                    int saved_errno = errno;
+                    int sock_error = 0;
+                    socklen_t len = sizeof(sock_error);
+                
+                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR,
+                                   &sock_error, &len) != 0) {
+                        sock_error = 0;
+                    }
+                
+                    /* SO_ERROR may already have been cleared. */
+                    if (sock_error == 0)
+                        sock_error = saved_errno;
+                
+                    switch (sock_error) {
+                        case ECONNRESET:
+                            gs_error_set("SSH connection reset by remote host");
+                            break;
+                
+                        case ETIMEDOUT:
+                            gs_error_set("SSH connection timed out");
+                            break;
+                
+                        case ECONNREFUSED:
+                            gs_error_set("SSH connection refused");
+                            break;
+                
+                        case ENETUNREACH:
+                            gs_error_set("SSH network is unreachable");
+                            break;
+                
+                        case EHOSTUNREACH:
+                            gs_error_set("SSH remote host is unreachable");
+                            break;
+                
+                        case ENETDOWN:
+                            gs_error_set("SSH network interface is down");
+                            break;
+                
+                        case EPIPE:
+                            gs_error_set("SSH connection broken (broken pipe)");
+                            break;
+                        case ECONNABORTED:
+                            gs_error_set("SSH connection aborted (network disconnected)");
+                            break;
+                
+                        case EAGAIN:
+                        #if EWOULDBLOCK != EAGAIN
+                        case EWOULDBLOCK:
+                        #endif
+                            gs_error_set("SSH connection temporarily unavailable");
+                            break;
+                    
+                        default:
+                            gs_error_set("SSH transport failed while reading channel data (error %d)",
+                                         sock_error);
+                            break;
+                    }
+                    if (sock_error == ECONNABORTED) {
+                        wait_socket(c);
+                    } else {
+                        keep_alive_stop(ka);
+                        return -1;
+                    }
                 }
                 break;
             }
@@ -1030,11 +1126,8 @@ static int interactive_impl(SSHClient *c, const char *project,
     if (raw) tty_restore(STDIN_FILENO, &old_state);
     if (own_pf) port_forward_manager_free(pf);
     if (lost) {
-        fprintf(stderr, "[SSH connection lost] SSH connection disconnected.\n");
-        fprintf(stderr, "Closing active port forwarding connections...\n");
-        fprintf(stderr, "Port forwarding stopped.\n");
-        gs_error_set("SSH connection disconnected");
-        fprintf(stderr, "GShell session terminated.\n");
+        char *msg = gs_strdup(gs_error());
+        gs_error_set("SSH connection disconnected (%s)", msg);
         return -1;
     }
     if (rc != 0) return rc;
