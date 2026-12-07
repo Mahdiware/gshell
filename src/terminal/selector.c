@@ -147,20 +147,24 @@ static void print_answer(const char *question, const char *email)
     char msg[1024], shown[1024];
     snprintf(msg, sizeof(msg), "? %s: %s", question, email);
     fit_utf8(msg, cols > 2 ? cols - 1 : 1, shown, sizeof(shown));
-    printf("\r\033[2K%s\n", shown);
+    printf("\r\033[2K%s\r\n", shown);
 }
 
 static void clear_previous_frame(int printed)
 {
     if (printed <= 0) return;
-    /* The cursor sits just below the last printed line. Move to the first
-     * line of the selector, clear each affected line, then return there. */
+    /* Move to the first line of the previous frame. */
     printf("\033[%dA", printed);
+
+    /* Clear every line while keeping the cursor on the first line. */
     for (int i = 0; i < printed; i++) {
         printf("\r\033[2K");
-        if (i + 1 < printed) printf("\n");
+        if (i + 1 < printed)
+            printf("\033[1B");
     }
-    if (printed > 1) printf("\r\033[%dA", printed - 1);
+    /* Return to the first line and column zero. */
+    printf("\033[%dA\r", printed - 1);
+    fflush(stdout);
 }
 
 static void render_frame(const char *question, char **items, size_t *filtered,
@@ -224,7 +228,7 @@ static int terminal_select(const char *question, char **items, size_t n,
 
     /* gh hides the cursor while it redraws the selector and shows it again
      * when it is done. This avoids a flashing caret inside the result list. */
-    printf("\033[?25l");
+    printf("\033[?25l\r");
     fflush(stdout);
 
     selected = choose_default(items, n, default_email);
@@ -306,14 +310,25 @@ static int terminal_select(const char *question, char **items, size_t n,
 
     /* Erase only the lines we own, then make the cursor visible again. */
     clear_previous_frame(printed);
-    printf("\033[?25h");
-    if (rc == 0) print_answer(question, items[*out_index]);
-    else fprintf(stderr, "Canceled.\n");
-    fflush(stdout);
 
+    /* Restore terminal settings before printing the final message. */
+    if (raw) {
+        tty_restore(STDIN_FILENO, &old);
+        raw = 0;
+    }
+
+    printf("\033[?25h\r");
+    if (rc == 0)
+        print_answer(question, items[*out_index]);
+    else
+        printf("Canceled.\r\n");
+
+    fflush(stdout);
     free(filtered);
-    if (raw) tty_restore(STDIN_FILENO, &old);
-    if (signals) restore_signals(&old_int, &old_term, &old_hup, &old_winch);
+
+    if (signals)
+        restore_signals(&old_int, &old_term, &old_hup, &old_winch);
+
     return rc;
 }
 
