@@ -52,10 +52,21 @@ char *gs_join_path(const char *a, const char *b); /* malloc'd, '/' separated */
 char *gs_path_relative(const char *base, const char *target);
 char *gs_expand_user(const char *path);        /* leading ~/ expanded via HOME */
 int gs_ensure_dir(const char *path, mode_t mode);
-/* Credential files: the requested mode is forced even if the file existed. */
+/* Like gs_ensure_dir(), but refuses a symlink in any existing component. */
+int gs_ensure_dir_nofollow(const char *path, mode_t mode);
+/* Credential files: the requested mode is forced even if the file existed,
+ * and the final path component may not be a symlink. */
 int gs_write_file_private(const char *path, const char *data, mode_t mode);
+/* Write and fsync an already-open descriptor (e.g. from mkstemp).  The
+ * descriptor remains owned by the caller. */
+int gs_write_fd_private(int fd, const char *data, mode_t mode);
 /* Ordinary files: the mode is filtered by the process umask. */
 int gs_write_file(const char *path, const char *data, mode_t mode);
+/* Remove a regular file using a directory descriptor, so the name cannot be
+ * swapped between inspection and unlink.  A missing file is success. */
+int gs_unlink_regular_file(const char *path);
+/* Flush a directory entry (call after rename/unlink for crash durability). */
+int gs_fsync_dir(const char *path);
 
 /* Single-quote a string for a POSIX shell, escaping embedded quotes. */
 char *gs_shell_quote(const char *s);

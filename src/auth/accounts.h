@@ -24,22 +24,23 @@ char *oauth_auth_query(const OAuthConfig *c, const char *state, const char *chal
 
 int oauth_exchange(const OAuthConfig *c, const char *code, const char *verifier, Token *out);
 int oauth_refresh(const OAuthConfig *c, const char *refresh_token, Token *out);
+/* Revoke the account's refresh token (or access token as fallback).
+ * Returns 0 when the token is gone or already invalid; -1 on transport or
+ * server failure, with gs_error() describing the failure. */
 int oauth_revoke(const Token *t);
 
 /* Extract the email claim from an ID token (JWT), or NULL. */
 char *oauth_email_from_id_token(const char *id_token);
 
-/* High-level commands / token source equivalents. */
-/* Run the PKCE flow and return the token and email without persisting them.
- * Account management decides whether/how to register the result. */
+/* The one authentication entry point: run the PKCE flow and return the token
+ * and email without persisting them.  `gshell accounts add` is the only
+ * command that registers the result. */
 int auth_login_into(UI *u, Token *out, char **email);
-int auth_logout(UI *u);
-/* Load credentials and refresh them when expired; persists refreshed tokens. */
+/* Load the selected account's credentials, refreshing an expired token and
+ * persisting the refreshed one. */
 int auth_get_token(Token *out);
 /* "Authorization: Bearer <token>" (malloc'd). */
 char *auth_bearer_header(const Token *t);
-
-
 
 /* Persistent registry of Google accounts.  The complete email address is the
  * unique account identifier; "default" and "active" are stored as such an
@@ -78,7 +79,9 @@ size_t accounts_find_exact(const Accounts *a, const char *email);
 size_t accounts_match_prefix(const Accounts *a, const char *prefix,
                              size_t *out, size_t cap);
 
-/* Mutations. accounts_add refuses duplicates, accounts_ensure does not. */
+/* Mutations. accounts_add refuses duplicates, accounts_ensure does not.
+ * accounts_remove revokes first and only then deletes local data; on any
+ * revocation or filesystem failure it leaves the account untouched. */
 int accounts_add(Accounts *a, const Token *tok, const char *email);
 int accounts_ensure(Accounts *a, const char *email);
 int accounts_remove(Accounts *a, const char *email);

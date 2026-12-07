@@ -21,15 +21,16 @@ void token_free(Token *t);
 /* ~/.config/gshell/... (or $XDG_CONFIG_HOME/gshell/...). */
 char *auth_config_root(void);
 char *auth_config_path(void);
-/* Returns GS_ERR_NO_CREDENTIALS when the file does not exist. */
-int token_from_email(Token *tok, char **email);
+/* Load the token file belonging to `email` (borrowed).  On success tok owns
+ * all of its strings, including a copy of the account address.  Returns
+ * GS_ERR_NO_CREDENTIALS when the file does not exist. */
+int token_from_email(Token *tok, const char *email);
+/* Load the selected account's token.  When `email` is non-NULL it receives a
+ * malloc'd copy of the canonical address; the caller owns it. */
 int auth_load_credentials(Token *tok, char **email);
-int auth_load_token(Token *tok);
-int auth_email(char **email);
-/* Serialize a token as the JSON stored for one account. */
+/* Serialize a token as the JSON stored for one account (malloc'd). */
 char *auth_serialize_token(const Token *t, const char *email);
 int auth_save_token(const Token *tok, const char *email);
-int auth_delete_token(void);
 
 /* Token validity uses a 10-second expiry delta. */
 int auth_token_valid(const Token *t);

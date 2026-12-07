@@ -16,7 +16,7 @@
 
 #define GS_OK 0
 #define GS_ERR (-1)
-/* No credentials were found: the CLI prints the "auth login" hint. */
+/* No credentials were found: the CLI prints the "accounts add" hint. */
 #define GS_ERR_NO_CREDENTIALS (-2)
 /* The interactive selector was cancelled (Ctrl+C / Esc / EOF). */
 #define GS_ERR_CANCELLED (-3)

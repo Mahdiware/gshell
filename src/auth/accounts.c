@@ -7,6 +7,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <openssl/sha.h>
@@ -56,6 +58,7 @@ char *oauth_pkce_verifier(void)
 
 char *oauth_pkce_challenge(const char *verifier)
 {
+    if (!verifier) { gs_error_set("PKCE verifier is missing"); return NULL; }
     unsigned char digest[SHA256_DIGEST_LENGTH];
     SHA256((const unsigned char *)verifier, strlen(verifier), digest);
     return gs_b64url_encode(digest, sizeof(digest));
@@ -91,7 +94,6 @@ char *oauth_auth_query(const OAuthConfig *c, const char *state, const char *chal
         { "scope", SCOPE_STRING },
         { "state", state },
     };
-    (void)c;
     return encode_pairs(pairs, sizeof(pairs) / sizeof(pairs[0]));
 }
 
@@ -134,10 +136,12 @@ static int token_request(const OAuthConfig *c, const char *grant_specific,
             else gs_error_set("oauth2: \"%s\"", code_str);
         } else {
             const char *reason = gs_http_status_text(res.status);
+            /* Never echo the raw response body: it is untrusted data and may
+             * contain fragments of previously submitted credentials. */
             if (*reason)
-                gs_error_set("oauth2: cannot fetch token: %d %s\nResponse: %s", res.status, reason, res.body);
+                gs_error_set("oauth2: cannot fetch token: %d %s", res.status, reason);
             else
-                gs_error_set("oauth2: cannot fetch token: %d\nResponse: %s", res.status, res.body);
+                gs_error_set("oauth2: cannot fetch token: %d", res.status);
         }
         json_free(err);
         http_result_free(&res);
@@ -162,36 +166,77 @@ int oauth_refresh(const OAuthConfig *c, const char *refresh_token, Token *out)
     return token_request(c, "refresh_token", NULL, NULL, refresh_token, out);
 }
 
+/* Interpret a revocation response using only its status and (for failures)
+ * the OAuth "error" code.  The response body is never echoed: it is untrusted
+ * and must not become a vehicle for leaking credentials into logs. */
+static int revoke_http_result(int status, const char *body)
+{
+    if (status == 200 || status == 204) return 0;
+    Json *j = body ? json_parse_string(body) : NULL;
+    const char *err = j ? json_get_str(j, "error", "") : "";
+    int already_invalid = err &&
+        (strcmp(err, "invalid_token") == 0 || strcmp(err, "invalid_grant") == 0);
+    json_free(j);
+    /* Google treats an unknown/expired/already-revoked token as a successful
+     * revocation.  Some deployments answer 400 with invalid_token instead:
+     * either way the credential is no longer usable, so do not block cleanup. */
+    if (status == 400 && already_invalid) return 0;
+    const char *reason = gs_http_status_text(status);
+    if (*reason)
+        gs_error_set("token revocation failed: HTTP %d %s", status, reason);
+    else
+        gs_error_set("token revocation failed: HTTP %d", status);
+    return -1;
+}
+
 int oauth_revoke(const Token *t)
 {
+    if (!t) { gs_error_set("no token to revoke"); return -1; }
     const char *value = (t->refresh_token && *t->refresh_token) ? t->refresh_token : t->access_token;
-    if (!value || !*value) return 0;
+    if (!value || !*value) {
+        gs_error_set("no token available to revoke");
+        return -1;
+    }
     char *enc = gs_url_encode(value);
     char *body = NULL;
-    if (asprintf(&body, "token=%s", enc) < 0) { free(enc); return -1; }
+    if (asprintf(&body, "token=%s", enc) < 0) {
+        free(enc);
+        gs_error_set("failed to build revocation request");
+        return -1;
+    }
     free(enc);
     const char *headers[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
+    /* Revocation is a cleanup step: one 15s attempt keeps account removal
+     * bounded instead of running the default five-attempt retry budget. */
+    RetryPolicy policy = gs_retry_default_policy();
+    policy.max_attempts = 1;
+    HttpOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.policy = &policy;
     HttpResult res;
-    if (gs_http_request(REVOKE_URL, "POST", body, headers, 15, &res) != 0) {
-        char *msg = gs_strdup(gs_error());
-        gs_error_set("failed to reach Google: %s", msg);
-        free(msg);
-        free(body);
-        http_result_free(&res);
-        return -1;
-    }
-    free(body);
-    if (res.status != 200) {
-        const char *reason = gs_http_status_text(res.status);
-        if (*reason)
-            gs_error_set("Google rejected the token: %d %s", res.status, reason);
-        else
-            gs_error_set("Google rejected the token: %d", res.status);
-        http_result_free(&res);
-        return -1;
-    }
+    int rc = gs_http_request_with_options(REVOKE_URL, "POST", body, headers, 15,
+                                          &opts, &res);
+    int status = res.status;
+    char *reply = gs_strdup(res.body ? res.body : "");
     http_result_free(&res);
-    return 0;
+    free(body);
+
+    int result;
+    if (status >= 400) {
+        /* gs_http_request() reports HTTP failures as a request error and
+         * keeps the status/body for us; classify them explicitly instead of
+         * misreporting them as connectivity problems. */
+        result = revoke_http_result(status, reply);
+    } else if (rc != 0) {
+        char *msg = gs_strdup(gs_error());
+        gs_error_set("failed to reach Google: %s", msg ? msg : "unknown error");
+        free(msg);
+        result = -1;
+    } else {
+        result = revoke_http_result(status, reply);
+    }
+    free(reply);
+    return result;
 }
 
 char *oauth_email_from_id_token(const char *id_token)
@@ -218,67 +263,28 @@ char *oauth_email_from_id_token(const char *id_token)
 
 char *auth_bearer_header(const Token *t)
 {
+    if (!t || !t->access_token || !*t->access_token) {
+        gs_error_set("no access token available");
+        return NULL;
+    }
     char *h = NULL;
-    if (asprintf(&h, "Authorization: Bearer %s", t->access_token) < 0) return NULL;
+    if (asprintf(&h, "Authorization: Bearer %s", t->access_token) < 0) {
+        gs_error_set("failed to build authorization header");
+        return NULL;
+    }
     return h;
 }
 
-int get_token_email(Token *out, char **email)
-{
-    Token loaded;
-    token_init(&loaded);
-    int rc = token_from_email(&loaded, email);
-    printf("email: %s\n", *email);
-    if (rc != 0) {
-        token_free(&loaded);
-        free(email);
-        return rc;
-    }
-    if (auth_token_valid(&loaded)) {
-        token_free(out);
-        *out = loaded;
-        memset(&loaded, 0, sizeof(loaded));
-        /* Re-persist every successfully loaded token, even when no refresh
-         * was needed. */
-        auth_save_token(out, email ? email : out->email);
-        free(email);
-        return 0;
-    }
-    OAuthConfig conf;
-    oauth_config_init(&conf);
-    Token refreshed;
-    token_init(&refreshed);
-    /* Google's refresh response usually omits refresh_token; carry the
-     * current one forward so it can be used for the next refresh. */
-    if (loaded.refresh_token) refreshed.refresh_token = gs_strdup(loaded.refresh_token);
-    rc = oauth_refresh(&conf, loaded.refresh_token, &refreshed);
-    if (rc != 0) {
-        token_free(&refreshed);
-        char *msg = gs_strdup(gs_error());
-        if (strstr(msg, "invalid_grant") || strstr(msg, "expired") || strstr(msg, "revoked"))
-            gs_error_set("authentication expired or was revoked; run `gshell auth login` to sign in again");
-        else gs_error_set("%s", msg);
-        free(msg);
-    } else {
-        token_free(out);
-        *out = refreshed;
-        memset(&refreshed, 0, sizeof(refreshed));
-        auth_save_token(out, email ? email : loaded.email);
-    }
-    token_free(&loaded);
-    free(email);
-    oauth_config_free(&conf);
-    return rc;
-}
-
-
+/* Shared by the single authentication consumer: load the selected account,
+ * refresh it when needed, and persist the result.  All ownership transfers
+ * are explicit: a Token owns its strings, `email` is a separate malloc'd copy. */
 int auth_get_token(Token *out)
 {
+    if (!out) { gs_error_set("invalid token pointer"); return -1; }
     Token loaded;
     token_init(&loaded);
     char *email = NULL;
     int rc = auth_load_credentials(&loaded, &email);
-    printf("email: %s\n", email);
     if (rc != 0) {
         token_free(&loaded);
         free(email);
@@ -290,10 +296,11 @@ int auth_get_token(Token *out)
         memset(&loaded, 0, sizeof(loaded));
         /* Re-persist every successfully loaded token, even when no refresh
          * was needed. */
-        auth_save_token(out, email ? email : out->email);
+        rc = auth_save_token(out, email ? email : out->email);
         free(email);
-        return 0;
+        return rc;
     }
+
     OAuthConfig conf;
     oauth_config_init(&conf);
     Token refreshed;
@@ -303,18 +310,18 @@ int auth_get_token(Token *out)
     if (loaded.refresh_token) refreshed.refresh_token = gs_strdup(loaded.refresh_token);
     rc = oauth_refresh(&conf, loaded.refresh_token, &refreshed);
     if (rc != 0) {
-        token_free(&refreshed);
         char *msg = gs_strdup(gs_error());
         if (strstr(msg, "invalid_grant") || strstr(msg, "expired") || strstr(msg, "revoked"))
-            gs_error_set("authentication expired or was revoked; run `gshell auth login` to sign in again");
+            gs_error_set("authentication expired or was revoked; run `gshell accounts add` again");
         else gs_error_set("%s", msg);
         free(msg);
     } else {
         token_free(out);
         *out = refreshed;
         memset(&refreshed, 0, sizeof(refreshed));
-        auth_save_token(out, email ? email : loaded.email);
+        rc = auth_save_token(out, email ? email : loaded.email);
     }
+    token_free(&refreshed);
     token_free(&loaded);
     free(email);
     oauth_config_free(&conf);
@@ -323,30 +330,33 @@ int auth_get_token(Token *out)
 
 int auth_login_into(UI *u, Token *out, char **email)
 {
+    if (!u || !out) { gs_error_set("invalid login arguments"); return -1; }
+    if (email) *email = NULL;
     OAuthConfig conf;
     oauth_config_init(&conf);
     char *verifier = oauth_pkce_verifier();
-    if (!verifier) { oauth_config_free(&conf); return -1; }
-    char *challenge = oauth_pkce_challenge(verifier);
-    char *query = oauth_auth_query(&conf, "gshell-cli", challenge);
+    char *challenge = verifier ? oauth_pkce_challenge(verifier) : NULL;
+    char *query = challenge ? oauth_auth_query(&conf, "gshell-cli", challenge) : NULL;
     char *auth_url = NULL;
-    if (asprintf(&auth_url, "%s?%s", conf.auth_url, query) < 0) auth_url = NULL;
+    if (query && asprintf(&auth_url, "%s?%s", conf.auth_url, query) < 0) auth_url = NULL;
     free(query); free(challenge);
+    if (!auth_url) {
+        gs_error_set("failed to build authorization URL");
+        free(verifier);
+        oauth_config_free(&conf);
+        return -1;
+    }
 
     ui_infof(u, "Go to the following link in your browser, and complete the sign-in prompts:");
     ui_infof(u, "");
-    ui_infof(u, "    %s", auth_url ? auth_url : "");
+    ui_infof(u, "    %s", auth_url);
     ui_infof(u, "");
 
     char *code = NULL;
     int rc = ui_prompt(u, "Once finished, enter the verification code provided in your browser: ", &code);
-    if (rc != 0) {
-        gs_error_set("failed to read verification code: EOF");
-        free(code); free(auth_url); free(verifier); oauth_config_free(&conf);
-        return -1;
-    }
-    if (!*code) {
-        gs_error_set("verification code cannot be empty");
+    if (rc != 0 || !code || !*code) {
+        gs_error_set(rc != 0 ? "failed to read verification code: EOF"
+                             : "verification code cannot be empty");
         free(code); free(auth_url); free(verifier); oauth_config_free(&conf);
         return -1;
     }
@@ -368,42 +378,6 @@ int auth_login_into(UI *u, Token *out, char **email)
     token_free(&tok);
     free(code); free(auth_url); free(verifier);
     oauth_config_free(&conf);
-    return rc;
-}
-
-int auth_login(UI *u)
-{
-    Token tok;
-    token_init(&tok);
-    char *email = NULL;
-    int rc = auth_login_into(u, &tok, &email);
-    if (rc != 0) { token_free(&tok); free(email); return -1; }
-    if (auth_save_token(&tok, email ? email : "") != 0) {
-        char *msg = gs_strdup(gs_error());
-        gs_error_set("failed to save credentials: %s", msg);
-        free(msg);
-        rc = -1;
-    }
-    token_free(&tok);
-    free(email);
-    return rc;
-}
-
-int auth_logout(UI *u)
-{
-    Token tok;
-    token_init(&tok);
-    int rc = auth_load_token(&tok);
-    if (rc == GS_ERR_NO_CREDENTIALS) { gs_error_set("not logged in"); return -1; }
-    if (rc != 0) return rc;
-    if (oauth_revoke(&tok) != 0) {
-        char *msg = gs_strdup(gs_error());
-        ui_warnf(u, "Could not revoke credentials: %s", msg);
-        free(msg);
-    }
-    rc = auth_delete_token();
-    if (rc == 0) ui_successf(u, "Logged out. Credentials removed.");
-    token_free(&tok);
     return rc;
 }
 
@@ -440,6 +414,69 @@ char *accounts_index_path(void)
     return path;
 }
 
+/* Refuse a symlinked credential directory: all token and index paths are
+ * resolved beneath it, and chmod()/rename() must not follow an attacker's
+ * link out of the configuration tree. */
+static int accounts_prepare_dir(void)
+{
+    char *dir = accounts_dir();
+    struct stat st;
+    if (lstat(dir, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        gs_error_set("credential directory is not a real directory: %s", dir);
+        free(dir);
+        return -1;
+    }
+    int rc = gs_ensure_dir_nofollow(dir, 0700);
+    free(dir);
+    return rc;
+}
+
+/* Serialize index/credential mutations across processes sharing this config.
+ * The lock file is private and O_NOFOLLOW protects its final component. */
+static int accounts_lock_fd = -1;
+
+static int accounts_lock(void)
+{
+    char *dir = accounts_dir();
+    if (gs_ensure_dir_nofollow(dir, 0700) != 0) { free(dir); return -1; }
+    char *path = NULL;
+    if (asprintf(&path, "%s/.lock", dir) < 0) {
+        gs_error_set("failed to allocate lock path");
+        free(dir);
+        return -1;
+    }
+    free(dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        gs_error_set("failed to open account lock: %s", strerror(errno));
+        free(path);
+        return -1;
+    }
+    free(path);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        gs_error_set("account lock is not a regular file");
+        close(fd);
+        return -1;
+    }
+    if (flock(fd, LOCK_EX) != 0) {
+        gs_error_set("failed to lock account store: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    accounts_lock_fd = fd;
+    return 0;
+}
+
+static void accounts_unlock(void)
+{
+    if (accounts_lock_fd >= 0) {
+        flock(accounts_lock_fd, LOCK_UN);
+        close(accounts_lock_fd);
+        accounts_lock_fd = -1;
+    }
+}
+
 /* Build a stable, filesystem-safe name from a complete email address. Every
  * byte outside [A-Za-z0-9._-] is hex-encoded, so e.g. a+b@gmail.com and
  * a-b@gmail.com can never collide. */
@@ -472,7 +509,7 @@ char *accounts_token_path(const char *email)
 
 /* The canonical account identity is the trimmed, case-insensitive email.
  * Every insertion goes through here, so duplicate registry entries (from a
- * hand-edited accounts.json or from `auth login`) are collapsed once, at the
+ * hand-edited accounts.json) are collapsed once, at the
  * source, instead of being filtered ad hoc by each caller. */
 static int push_email(Accounts *a, const char *email)
 {
@@ -526,13 +563,31 @@ static void reorder_default(Accounts *a)
     a->items[idx] = first;
 }
 
+/* Read a configuration or credential file without following a symlink in the
+ * final component.  A missing file is reported through `missing`. */
 static char *read_whole_file(const char *path, size_t *len_out, int *missing)
 {
-    FILE *f = fopen(path, "rb");
+    if (missing) *missing = 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int err = errno;
+        if (missing && err == ENOENT) *missing = 1;
+        if (err == ELOOP)
+            gs_error_set("refusing to read through a symlink: %s", path);
+        else if (err != ENOENT)
+            gs_error_set("failed to read %s: %s", path, strerror(err));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        gs_error_set("refusing to read a non-regular file: %s", path);
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
     if (!f) {
-        *missing = (errno == ENOENT);
-        if (!*missing)
-            gs_error_set("failed to read %s: %s", path, strerror(errno));
+        close(fd);
+        gs_error_set("failed to read %s", path);
         return NULL;
     }
     if (fseek(f, 0, SEEK_END) != 0) {
@@ -560,6 +615,12 @@ int accounts_load(Accounts *a)
     char *data = read_whole_file(path, &len, &missing);
     free(path);
     if (!data) {
+        /* A missing index is the normal first-run state, not a read error. */
+        if (missing) {
+            a->load_err = GS_ERR_NO_CREDENTIALS;
+            gs_error_set("not authenticated");
+            return GS_ERR_NO_CREDENTIALS;
+        }
         a->load_err = -1;
         return -1;
     }
@@ -593,12 +654,10 @@ int accounts_load(Accounts *a)
     return 0;
 }
 
-int accounts_save(const Accounts *a)
+/* The index on disk contains only the default address and the account list.
+ * `active_email` is process-local and is deliberately never persisted. */
+static char *accounts_index_json(const Accounts *a)
 {
-    char *dir = accounts_dir();
-    if (gs_ensure_dir(dir, 0700) != 0) { free(dir); return -1; }
-    free(dir);
-    char *path = accounts_index_path();
     Str s;
     str_init(&s);
     str_append(&s, "{\n");
@@ -614,10 +673,57 @@ int accounts_save(const Accounts *a)
         free(q);
     }
     str_append(&s, "]\n}");
-    int rc = gs_write_file_private(path, s.data, 0600);
-    str_free(&s);
+    return str_take(&s);
+}
+
+int accounts_save(const Accounts *a)
+{
+    if (!a) { gs_error_set("invalid accounts pointer"); return -1; }
+    if (accounts_lock() != 0) return -1;
+    if (accounts_prepare_dir() != 0) { accounts_unlock(); return -1; }
+    char *path = accounts_index_path();
+    char *text = accounts_index_json(a);
+    int rc = gs_write_file_private(path, text, 0600);
+    free(text);
     free(path);
+    accounts_unlock();
     return rc;
+}
+
+/* Write a replacement index to a sibling temporary file.  The caller must
+ * rename() it into place only after the credential files are gone. */
+static char *accounts_stage_index(const Accounts *a)
+{
+    if (accounts_prepare_dir() != 0) return NULL;
+    char *dir = accounts_dir();
+    char *tmpl = NULL;
+    if (asprintf(&tmpl, "%s/.accounts.json.tmp.XXXXXX", dir) < 0) {
+        gs_error_set("failed to allocate temporary accounts path");
+        free(dir);
+        return NULL;
+    }
+    free(dir);
+    /* mkstemp() creates the file atomically with mode 0600 and O_EXCL, so a
+     * predictable name cannot be pre-created or replaced by another process. */
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        gs_error_set("failed to create temporary accounts file: %s", strerror(errno));
+        free(tmpl);
+        return NULL;
+    }
+    char *text = accounts_index_json(a);
+    int rc = gs_write_fd_private(fd, text, 0600);
+    free(text);
+    if (close(fd) != 0 && rc == 0) {
+        gs_error_set("failed to close temporary accounts file: %s", strerror(errno));
+        rc = -1;
+    }
+    if (rc != 0) {
+        (void)gs_unlink_regular_file(tmpl);
+        free(tmpl);
+        return NULL;
+    }
+    return tmpl;
 }
 
 Accounts *accounts_current(void)
@@ -639,9 +745,11 @@ void accounts_reload(void)
 
 static int write_token(const Token *tok, const char *email)
 {
-    char *dir = accounts_dir();
-    if (gs_ensure_dir(dir, 0700) != 0) { free(dir); return -1; }
-    free(dir);
+    if (!tok || !email || !*email) {
+        gs_error_set("invalid token or account email");
+        return -1;
+    }
+    if (accounts_prepare_dir() != 0) return -1;
     char *path = accounts_token_path(email);
     char *json = auth_serialize_token(tok, email);
     if (!json) { free(path); return -1; }
@@ -653,7 +761,7 @@ static int write_token(const Token *tok, const char *email)
 
 int accounts_add(Accounts *a, const Token *tok, const char *email)
 {
-    if (!email || !*email) {
+    if (!a || !email || !*email) {
         gs_error_set("account email is required");
         return -1;
     }
@@ -663,21 +771,31 @@ int accounts_add(Accounts *a, const Token *tok, const char *email)
         return -1;
     }
     push_email(a, email);
-    if (a->n == 1) a->default_email = gs_strdup(a->items[0]);
-    if (write_token(tok, email) != 0) {
+    const char *canonical = a->items[a->n - 1];
+    if (a->n == 1) a->default_email = gs_strdup(canonical);
+    if (write_token(tok, canonical) != 0) {
         /* Roll back the in-memory entry on failure. */
         free(a->items[--a->n]);
         if (a->n == 0) { free(a->default_email); a->default_email = NULL; }
         return -1;
     }
-    if (accounts_save(a) != 0) return -1;
+    if (accounts_save(a) != 0) {
+        /* The index is authoritative: an account without an index entry is
+         * unreachable, so do not leave an orphaned credential file behind. */
+        char *path = accounts_token_path(canonical);
+        (void)gs_unlink_regular_file(path);
+        free(path);
+        free(a->items[--a->n]);
+        if (a->n == 0) { free(a->default_email); a->default_email = NULL; }
+        return -1;
+    }
     a->load_err = 0;
     return 0;
 }
 
 int accounts_ensure(Accounts *a, const char *email)
 {
-    if (!email || !*email) {
+    if (!a || !email || !*email) {
         gs_error_set("account email is required");
         return -1;
     }
@@ -711,24 +829,215 @@ static size_t resolve_index(const Accounts *a, const char *query)
     return GS_ACCOUNTS_NPOS;
 }
 
+/* Drop every entry for one account from the in-memory registry and repair the
+ * default/active references.  Duplicate (case-insensitive) entries all refer
+ * to the same account and are removed together. */
+static void accounts_drop(Accounts *a, const char *email)
+{
+    size_t keep = 0;
+    for (size_t i = 0; i < a->n; i++) {
+        if (gs_email_equal(a->items[i], email)) {
+            free(a->items[i]);
+        } else {
+            a->items[keep++] = a->items[i];
+        }
+    }
+    a->n = keep;
+    if (a->default_email && gs_email_equal(a->default_email, email)) {
+        free(a->default_email);
+        a->default_email = NULL;
+    }
+    if (a->active_email && gs_email_equal(a->active_email, email)) {
+        free(a->active_email);
+        a->active_email = NULL;
+    }
+    /* Discard references that cannot be resolved to a surviving entry. */
+    if (a->default_email && accounts_find_exact(a, a->default_email) == GS_ACCOUNTS_NPOS) {
+        free(a->default_email);
+        a->default_email = NULL;
+    }
+    if (a->active_email && accounts_find_exact(a, a->active_email) == GS_ACCOUNTS_NPOS) {
+        free(a->active_email);
+        a->active_email = NULL;
+    }
+    if (a->n == 0) {
+        a->load_err = GS_ERR_NO_CREDENTIALS;
+        return;
+    }
+    if (!a->default_email) a->default_email = gs_strdup(a->items[0]);
+    if (!a->active_email) a->active_email = gs_strdup(a->default_email);
+    reorder_default(a);
+    a->load_err = 0;
+}
+
+/* A spelling of the same account may have its own token file.  Only regular
+ * files participate in the removal; a symlink is refused rather than followed
+ * or unlinked. */
+static int token_file_state(const char *path, int *present)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        *present = 1;
+        if (!S_ISREG(st.st_mode)) {
+            gs_error_set("refusing a non-regular credential file: %s", path);
+            return -1;
+        }
+        return 0;
+    }
+    if (errno == ENOENT) { *present = 0; return 0; }
+    gs_error_set("failed to inspect credential file %s: %s", path, strerror(errno));
+    return -1;
+}
+
+/* Revocation first, then a two-phase local commit:
+ *
+ *   1. stage the replacement index (fsynced);
+ *   2. rename() it over accounts.json and fsync the directory -- the commit
+ *      point, after which no stale account reference can exist on disk;
+ *   3. delete the credential files and fsync the directory again.
+ *
+ * A crash before step 2 leaves the old index and its token files intact (only
+ * a remotely revoked token).  A crash after step 2 leaves orphaned, unreferenced
+ * token files but a consistent index, so recovery needs no journal. */
 int accounts_remove(Accounts *a, const char *email)
 {
-    Token tok;
-    token_init(&tok);
-    int rc = get_token_email(&tok, &email);
-    if (rc == GS_ERR_NO_CREDENTIALS) { gs_error_set("not logged in"); return -1; }
-    if (rc != 0) return rc;
-    if (oauth_revoke(&tok) != 0) {
-        char *msg = gs_strdup(gs_error());
-        gs_error_set("Could not revoke credentials: %s", msg);
-        free(msg);
+    if (!a) { gs_error_set("invalid accounts pointer"); return -1; }
+    if (accounts_lock() != 0) return -1;
+
+    int rc = -1;
+    char *canonical = NULL;
+    char **paths = NULL;
+    char **owners = NULL;
+    size_t nfiles = 0;
+    char *tmp = NULL;      /* owned until rename() succeeds */
+    char *failure = NULL;  /* first post-commit problem, if any */
+
+    /* The global store may have been loaded before another process changed
+     * the index.  Re-read it under the lock; keep the process-local selection
+     * only if that account still exists. */
+    if (a == accounts_current()) {
+        char *active = a->active_email ? gs_strdup(a->active_email) : NULL;
+        accounts_load(a);
+        if (active) {
+            if (accounts_find_exact(a, active) != GS_ACCOUNTS_NPOS) a->active_email = active;
+            else free(active);
+        }
+        if (a->load_err != 0 && a->load_err != GS_ERR_NO_CREDENTIALS) goto done;
     }
-return 0;
-    
+
+    size_t idx = resolve_index(a, email);
+    if (idx == GS_ACCOUNTS_NPOS) goto done;
+    canonical = gs_strdup(a->items[idx]);
+    paths = gs_malloc(a->n * sizeof(*paths));
+    owners = gs_malloc(a->n * sizeof(*owners));
+
+    for (size_t i = 0; i < a->n; i++) {
+        if (!gs_email_equal(a->items[i], canonical)) continue;
+        char *path = accounts_token_path(a->items[i]);
+        int seen = 0;
+        for (size_t j = 0; j < nfiles; j++) {
+            if (strcmp(paths[j], path) == 0) { seen = 1; break; }
+        }
+        if (seen) { free(path); continue; }
+        int present = 0;
+        if (token_file_state(path, &present) != 0) { free(path); goto done; }
+        if (!present) { free(path); continue; }
+        paths[nfiles] = path;
+        owners[nfiles] = gs_strdup(a->items[i]);
+        nfiles++;
+    }
+    if (nfiles == 0) {
+        gs_error_set("no credentials found for %s; cannot revoke", canonical);
+        goto done;
+    }
+
+    /* Revoke every distinct token belonging to this account: a hand-edited
+     * registry can hold several spellings with different stored tokens. */
+    for (size_t k = 0; k < nfiles; k++) {
+        Token tok;
+        token_init(&tok);
+        /* token_from_email() re-derives the path from a canonical address, so
+         * the token can only come from the account being removed. */
+        int trc = token_from_email(&tok, owners[k]);
+        if (trc == 0) trc = oauth_revoke(&tok);
+        token_free(&tok);
+        if (trc != 0) {
+            char *msg = gs_strdup(gs_error());
+            gs_error_set("could not revoke credentials for %s: %s", canonical,
+                         msg ? msg : "unknown error");
+            free(msg);
+            goto done;
+        }
+    }
+
+    Accounts next;
+    accounts_init(&next);
+    for (size_t i = 0; i < a->n; i++) {
+        if (!gs_email_equal(a->items[i], canonical)) push_email(&next, a->items[i]);
+    }
+    next.default_email = (a->default_email && !gs_email_equal(a->default_email, canonical))
+                             ? gs_strdup(a->default_email) : NULL;
+    next.active_email = (a->active_email && !gs_email_equal(a->active_email, canonical))
+                            ? gs_strdup(a->active_email) : NULL;
+    accounts_drop(&next, canonical);
+    tmp = accounts_stage_index(&next);
+    accounts_free(&next);
+    if (!tmp) goto done;
+
+    char *dir = accounts_dir();
+    char *index = accounts_index_path();
+    int renamed = rename(tmp, index) == 0;
+    int commit_err = errno;
+    if (renamed) {
+        free(tmp);
+        tmp = NULL; /* ownership moved to accounts.json */
+    } else {
+        gs_error_set("could not update account configuration: %s", strerror(commit_err));
+    }
+    free(index);
+
+    if (renamed) {
+        if (gs_fsync_dir(dir) != 0 && !failure) failure = gs_strdup(gs_error());
+        for (size_t j = 0; j < nfiles; j++) {
+            if (gs_unlink_regular_file(paths[j]) != 0 && !failure) {
+                failure = gs_strdup(gs_error());
+            }
+        }
+        if (gs_fsync_dir(dir) != 0 && !failure) failure = gs_strdup(gs_error());
+        /* The index is already authoritative; keep in-memory state in step. */
+        accounts_drop(a, canonical);
+        rc = 0;
+    }
+    free(dir);
+
+    if (failure) {
+        char *msg = gs_strdup(gs_error());
+        gs_error_set("account %s removed from configuration, but cleanup failed: %s (%s)",
+                     canonical, failure, msg ? msg : "unknown error");
+        free(msg);
+        free(failure);
+        rc = -1;
+    }
+
+done:
+    if (tmp) (void)gs_unlink_regular_file(tmp);
+    free(tmp);
+    if (paths) {
+        for (size_t j = 0; j < nfiles; j++) {
+            free(paths[j]);
+            free(owners[j]);
+        }
+    }
+    free(paths);
+    free(owners);
+    free(canonical);
+    accounts_unlock();
+    return rc;
 }
 
 int accounts_set_default(Accounts *a, const char *email)
 {
+    if (!a) { gs_error_set("invalid accounts pointer"); return -1; }
     size_t idx = resolve_index(a, email);
     if (idx == GS_ACCOUNTS_NPOS) return -1;
     char *canonical = gs_strdup(a->items[idx]);
@@ -740,6 +1049,7 @@ int accounts_set_default(Accounts *a, const char *email)
 
 int accounts_set_active(Accounts *a, const char *email)
 {
+    if (!a) { gs_error_set("invalid accounts pointer"); return -1; }
     if (!email || !*email) {
         free(a->active_email);
         a->active_email = NULL;

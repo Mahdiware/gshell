@@ -642,9 +642,8 @@ static int select_account(CmdId cmd, Parsed *p)
                 fprintf(stderr, "No Google accounts found.\n");
                 fprintf(stderr, "Add one with: gshell accounts add\n");
             } else {
-                /* Keep the historical "not authenticated" hint for the
-                 * read-only commands while pointing at account setup too. */
-                fprintf(stderr, "Not authenticated.\nRun: gshell auth login\n");
+                /* Read-only commands share the same account setup hint. */
+                fprintf(stderr, "Not authenticated.\n");
                 fprintf(stderr, "Add one with: gshell accounts add\n");
             }
         }
@@ -720,7 +719,7 @@ int cli_main(int argc, char **argv)
     if (rc == 0) rc = dispatch(cmd, &p);
 
     if (rc == GS_ERR_NO_CREDENTIALS) {
-        fprintf(stderr, "Not authenticated.\nRun: gshell auth login\n");
+        fprintf(stderr, "Not authenticated.\nAdd one with: gshell accounts add\n");
         rc = 1;
     } else if (rc == GS_ERR_CANCELLED || rc == GS_ERR_NO_ACCOUNTS) {
         /* The selector or the account hint already explained what happened. */

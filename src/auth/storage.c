@@ -6,6 +6,7 @@
 #include "../utils/util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -117,25 +118,54 @@ int auth_token_from_json(Token *t, const char *body)
     return 0;
 }
 
-int token_from_email(Token *tok, char **email)
+/* Open a credential file without following a symlink in the final component.
+ * This keeps an attacker-controlled link from redirecting token reads. */
+static FILE *open_token_file(const char *path, int *missing)
 {
-    char *path = accounts_token_path(email);
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    if (missing) *missing = 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
         int err = errno;
-        free(path);
-        /* Only a missing file means "not authenticated"; other failures
-         * are reported as read errors. */
-        if (err == ENOENT) {
-            gs_error_set("not authenticated");
-            return GS_ERR_NO_CREDENTIALS;
-        }
-        gs_error_set("failed to read credentials file: %s", strerror(err));
+        if (err == ENOENT && missing) *missing = 1;
+        if (err == ELOOP)
+            gs_error_set("refusing to read credentials through a symlink");
+        else if (err != ENOENT)
+            gs_error_set("failed to read credentials file: %s", strerror(err));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        gs_error_set("refusing to read a non-regular credentials file");
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); gs_error_set("failed to read credentials file"); }
+    return f;
+}
+
+int token_from_email(Token *tok, const char *email)
+{
+    if (!tok || !email || !*email) {
+        gs_error_set("account email is required to read credentials");
         return -1;
     }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); free(path); gs_error_set("failed to read credentials file"); return -1; }
+    char *path = accounts_token_path(email);
+    int missing = 0;
+    FILE *f = open_token_file(path, &missing);
+    if (!f) {
+        int rc = missing ? GS_ERR_NO_CREDENTIALS : -1;
+        if (missing) gs_error_set("not authenticated");
+        free(path);
+        return rc;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f); free(path); gs_error_set("failed to read credentials file"); return -1;
+    }
     long len = ftell(f);
-    if (len < 0) { fclose(f); free(path); gs_error_set("failed to read credentials file"); return -1; }
+    if (len < 0) {
+        fclose(f); free(path); gs_error_set("failed to read credentials file"); return -1;
+    }
     rewind(f);
     char *data = gs_malloc((size_t)len + 1);
     size_t got = fread(data, 1, (size_t)len, f);
@@ -160,7 +190,8 @@ int token_from_email(Token *tok, char **email)
     tok->expires_in = json_get_ll(j, "expires_in", 0);
     v = json_get_str(j, "expiry", NULL);
     if (v) auth_parse_expiry(tok, v);
-
+    /* The registry's canonical address is authoritative; never trust the
+     * possibly absent or stale "email" field in the token file. */
     tok->email = gs_strdup(email);
     json_free(j);
     return 0;
@@ -169,6 +200,11 @@ int token_from_email(Token *tok, char **email)
 int auth_load_credentials(Token *tok, char **email)
 {
     Accounts *a = accounts_current();
+    if (email) *email = NULL;
+    if (!a || !tok) {
+        gs_error_set("invalid account or token pointer");
+        return -1;
+    }
     if (a->load_err == GS_ERR_NO_CREDENTIALS || a->n == 0) {
         gs_error_set("not authenticated");
         return GS_ERR_NO_CREDENTIALS;
@@ -177,24 +213,19 @@ int auth_load_credentials(Token *tok, char **email)
 
     const char *account = a->active_email ? a->active_email :
                           (a->default_email ? a->default_email : a->items[0]);
-    if (email) *email = gs_strdup(account);
-    return token_from_email(tok, account);
-    
-}
-
-int auth_load_token(Token *tok) { return auth_load_credentials(tok, NULL); }
-
-int auth_email(char **email)
-{
-    Token tok;
-    token_init(&tok);
-    int rc = auth_load_credentials(&tok, email);
-    token_free(&tok);
+    char *copy = gs_strdup(account);
+    int rc = token_from_email(tok, copy);
+    if (rc == 0 && email) {
+        *email = copy;
+        copy = NULL;
+    }
+    free(copy);
     return rc;
 }
 
 char *auth_serialize_token(const Token *t, const char *email)
 {
+    if (!t) { gs_error_set("invalid token pointer"); return NULL; }
     Str s;
     str_init(&s);
     str_append(&s, "{\n");
@@ -227,6 +258,7 @@ char *auth_serialize_token(const Token *t, const char *email)
 
 int auth_save_token(const Token *t, const char *email)
 {
+    if (!t) { gs_error_set("invalid token pointer"); return -1; }
     Accounts *a = accounts_current();
     const char *target = (email && *email) ? email :
                          (a->active_email ? a->active_email :
@@ -244,8 +276,15 @@ int auth_save_token(const Token *t, const char *email)
         a->active_email = gs_strdup(idx != GS_ACCOUNTS_NPOS ? a->items[idx] : target);
     }
     char *dir = accounts_dir();
-    if (gs_ensure_dir(dir, 0700) != 0) { free(dir); return -1; }
+    struct stat st;
+    if (lstat(dir, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        gs_error_set("credential directory is not a real directory: %s", dir);
+        free(dir);
+        return -1;
+    }
+    int dir_rc = gs_ensure_dir_nofollow(dir, 0700);
     free(dir);
+    if (dir_rc != 0) return -1;
     char *path = accounts_token_path(target);
     char *json = auth_serialize_token(t, target);
     if (!json) { free(path); return -1; }
@@ -253,13 +292,4 @@ int auth_save_token(const Token *t, const char *email)
     free(json);
     free(path);
     return rc;
-}
-
-int auth_delete_token(void)
-{
-    Accounts *a = accounts_current();
-    if (a->n == 0) return 0;
-    const char *target = a->active_email ? a->active_email :
-                         (a->default_email ? a->default_email : a->items[0]);
-    return accounts_remove(a, target);
 }

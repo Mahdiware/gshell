@@ -5,7 +5,6 @@
 #include "account_select.h"
 
 #include "../auth/accounts.h"
-#include "../auth/accounts.h"
 #include "../utils/util.h"
 
 int cmd_accounts_list(void)
@@ -115,8 +114,13 @@ int cmd_accounts_remove(const char *query)
     free(label);
     free(answer);
 
-    rc = accounts_remove(accounts_current(), email);
-    if (rc == 0) ui_successf(&cli_ctx.ui, "Removed account %s", email);
+    Accounts *a = accounts_current();
+    rc = accounts_remove(a, email);
+    if (rc == 0) {
+        ui_successf(&cli_ctx.ui, "Removed account %s", email);
+        if (a->n == 0)
+            ui_infof(&cli_ctx.ui, "No accounts remain. Add one with: gshell accounts add");
+    }
     free(email);
     return rc;
 }

@@ -59,10 +59,10 @@ Termux automatically installs GShell into `$PREFIX/bin`.
 
 ## Quick Start
 
-Authenticate with Google:
+Authenticate with Google by adding an account:
 
 ``` sh
-gshell auth login
+gshell accounts add
 ```
 
 Open an interactive Cloud Shell session:
@@ -95,12 +95,10 @@ gshell cp remote:~/file.txt ./
   Command                             Description
   ----------------------------------- -------------------------------------
   `gshell`                            Open an interactive SSH session
-  `gshell auth login`                 Sign in with Google
-  `gshell auth status`                Show authentication status
-  `gshell auth logout`                Remove saved credentials
+  `gshell accounts add`               Sign in and add an account
   `gshell accounts list`              List Google accounts
-  `gshell accounts add`               Add an account
-  `gshell accounts remove`            Remove an account
+  `gshell accounts default <email>`   Set the default account
+  `gshell accounts remove <email>`    Revoke and remove an account
   `gshell run <command>`              Execute a remote command
   `gshell cp <source> <dest>`         Transfer files using SFTP
   `gshell forward <spec>`             Forward local TCP ports

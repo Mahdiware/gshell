@@ -89,7 +89,7 @@ static int refresh_token(CloudClient *c)
     } else {
         char *msg = gs_strdup(gs_error());
         if (strstr(msg, "invalid_grant") || strstr(msg, "expired") || strstr(msg, "revoked"))
-            gs_error_set("authentication expired or was revoked; run `gshell auth login` to sign in again");
+            gs_error_set("authentication expired or was revoked; run `gshell accounts add` to sign in again");
         else gs_error_set("%s", msg);
         free(msg);
     }

@@ -10,7 +10,6 @@ static const char *global_flags =
 static const char *commands =
     "Available Commands:\n"
     "  accounts          Manage Google Cloud Shell accounts\n"
-    "  auth              Manage Google authentication credentials\n"
     "  completion        Generate the autocompletion script for the specified shell\n"
     "  config            Manage gshell configuration\n"
     "  cp                Copy files between your machine and Cloud Shell\n"

@@ -20,7 +20,6 @@ typedef struct {
 extern CliContext cli_ctx;
 
 /* Command implementations; all return 0 on success, -1 (or GS_ERR_*) on error. */
-int cmd_auth_logout(void);
 int cmd_accounts_add(const char *hint);
 int cmd_accounts_list(void);
 int cmd_accounts_default(const char *query);

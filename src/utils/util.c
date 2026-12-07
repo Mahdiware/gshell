@@ -411,19 +411,74 @@ int gs_ensure_dir(const char *path, mode_t mode)
     return 0;
 }
 
-static int write_file_mode(const char *path, const char *data, mode_t mode, int force_mode)
+int gs_ensure_dir_nofollow(const char *path, mode_t mode)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0) {
-        gs_error_set("failed to write file %s: %s", path, strerror(errno));
+    if (!path || !*path) return 0;
+    char *copy = gs_strdup(path);
+    for (char *p = copy + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            struct stat st;
+            if (lstat(copy, &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) {
+                    gs_error_set("refusing symlink/non-directory in path: %s", copy);
+                    free(copy);
+                    return -1;
+                }
+            } else if (errno != ENOENT) {
+                gs_error_set("failed to inspect directory %s: %s", copy, strerror(errno));
+                free(copy);
+                return -1;
+            } else if (mkdir(copy, mode) != 0) {
+                gs_error_set("failed to create directory %s: %s", copy, strerror(errno));
+                free(copy);
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    struct stat st;
+    if (lstat(copy, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            gs_error_set("refusing symlink/non-directory in path: %s", copy);
+            free(copy);
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        gs_error_set("failed to inspect directory %s: %s", copy, strerror(errno));
+        free(copy);
+        return -1;
+    } else if (mkdir(copy, mode) != 0) {
+        gs_error_set("failed to create directory %s: %s", copy, strerror(errno));
+        free(copy);
+        return -1;
+    }
+    /* chmod() follows symlinks, but lstat() above established that the final
+     * component is a real directory. */
+    if (chmod(copy, mode) != 0) {
+        gs_error_set("failed to set permissions on %s: %s", copy, strerror(errno));
+        free(copy);
+        return -1;
+    }
+    free(copy);
+    return 0;
+}
+
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
+
+static int write_fd(int fd, const char *data, mode_t mode, int force_mode)
+{
+    if (fd < 0 || !data) {
+        gs_error_set("invalid file descriptor or contents");
         return -1;
     }
     /* open() only applies mode to a newly created file. Re-apply it for
      * credentials so a previously loose file cannot keep its old permissions.
      * Ordinary files keep the mode filtered by the process umask. */
     if (force_mode && fchmod(fd, mode) != 0) {
-        gs_error_set("failed to set permissions on %s: %s", path, strerror(errno));
-        close(fd);
+        gs_error_set("failed to set permissions: %s", strerror(errno));
         return -1;
     }
     size_t left = strlen(data);
@@ -431,28 +486,123 @@ static int write_file_mode(const char *path, const char *data, mode_t mode, int 
         ssize_t n = write(fd, data, left);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
-            gs_error_set("failed to write file %s: %s", path, strerror(errno));
-            close(fd);
+            gs_error_set("failed to write file: %s", strerror(errno));
             return -1;
         }
         data += n;
         left -= (size_t)n;
     }
-    if (close(fd) != 0) {
-        gs_error_set("failed to write file %s: %s", path, strerror(errno));
+    /* Without this, a rename can be durable while its contents are not. */
+    if (fsync(fd) != 0) {
+        gs_error_set("failed to sync file: %s", strerror(errno));
         return -1;
     }
     return 0;
 }
 
+int gs_write_fd_private(int fd, const char *data, mode_t mode)
+{
+    return write_fd(fd, data, mode, 1);
+}
+
+static int write_file_mode(const char *path, const char *data, mode_t mode,
+                           int force_mode, int nofollow)
+{
+    if (!path || !*path || !data) {
+        gs_error_set("invalid file path or contents");
+        return -1;
+    }
+    int flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+    if (nofollow) flags |= O_NOFOLLOW;
+    int fd = open(path, flags, mode);
+    if (fd < 0) {
+        if (errno == ELOOP)
+            gs_error_set("refusing to write through a symlink: %s", path);
+        else
+            gs_error_set("failed to write file %s: %s", path, strerror(errno));
+        return -1;
+    }
+    if (nofollow) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            gs_error_set("refusing to write to a non-regular file: %s", path);
+            close(fd);
+            return -1;
+        }
+    }
+    int rc = write_fd(fd, data, mode, force_mode);
+    if (close(fd) != 0 && rc == 0) {
+        gs_error_set("failed to close %s: %s", path, strerror(errno));
+        rc = -1;
+    }
+    return rc;
+}
+
 int gs_write_file_private(const char *path, const char *data, mode_t mode)
 {
-    return write_file_mode(path, data, mode, 1);
+    return write_file_mode(path, data, mode, 1, 1);
 }
 
 int gs_write_file(const char *path, const char *data, mode_t mode)
 {
-    return write_file_mode(path, data, mode, 0);
+    return write_file_mode(path, data, mode, 0, 0);
+}
+
+int gs_unlink_regular_file(const char *path)
+{
+    if (!path || !*path) {
+        gs_error_set("invalid file path");
+        return -1;
+    }
+    char *dir = gs_dirname(path);
+    char *base = gs_basename(path);
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        int err = errno;
+        free(dir);
+        free(base);
+        if (err == ENOENT) return 0;
+        gs_error_set("failed to open directory for %s: %s", path, strerror(err));
+        return -1;
+    }
+    struct stat st;
+    int rc = 0;
+    if (fstatat(dfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+            rc = 0;
+        } else {
+            gs_error_set("failed to inspect %s: %s", path, strerror(errno));
+            rc = -1;
+        }
+    } else if (!S_ISREG(st.st_mode)) {
+        gs_error_set("refusing to remove a non-regular file: %s", path);
+        rc = -1;
+    } else if (unlinkat(dfd, base, 0) != 0) {
+        gs_error_set("failed to remove %s: %s", path, strerror(errno));
+        rc = -1;
+    }
+    close(dfd);
+    free(dir);
+    free(base);
+    return rc;
+}
+
+int gs_fsync_dir(const char *path)
+{
+    if (!path || !*path) { gs_error_set("invalid directory path"); return -1; }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        gs_error_set("failed to open directory %s: %s", path, strerror(errno));
+        return -1;
+    }
+    int rc = fsync(fd);
+    int err = errno;
+    close(fd);
+    if (rc != 0) {
+        gs_error_set("failed to sync directory %s: %s", path, strerror(err));
+        return -1;
+    }
+    return 0;
 }
 
 /* Single-quote a string for a POSIX shell. An embedded quote is written as

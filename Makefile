@@ -5,7 +5,9 @@ CC         ?= cc
 PKG_CONFIG ?= pkg-config
 INSTALL    ?= install
 
-CFLAGS   ?= -Wall -Wextra -Wno-deprecated-declarations
+# -Woverlength-strings is disabled: the generated completion scripts are
+# intentionally stored as large string literals.
+CFLAGS   ?= -Wall -Wextra -Wpedantic -Wno-overlength-strings -Wno-deprecated-declarations
 CPPFLAGS ?=
 LDFLAGS  ?=
 LDLIBS   ?=
@@ -57,8 +59,11 @@ ifeq ($(BUILD),release)
     BUILD_CFLAGS := -O2 -DNDEBUG
 else ifeq ($(BUILD),debug)
     BUILD_CFLAGS := -O0 -g3 -DDEBUG
+else ifeq ($(BUILD),test)
+    BUILD_CFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+    BUILD_LDFLAGS := -fsanitize=address,undefined
 else
-    $(error Invalid BUILD='$(BUILD)'. Use BUILD=release or BUILD=debug)
+    $(error Invalid BUILD='$(BUILD)'. Use BUILD=release, BUILD=debug or BUILD=test)
 endif
 
 # Discover source files automatically
@@ -68,6 +73,15 @@ LIB_SRC := $(filter-out src/main.c,$(SRC))
 
 OBJ     := $(patsubst %.c,$(OBJ_DIR)/%.o,$(SRC))
 LIB_OBJ := $(patsubst %.c,$(OBJ_DIR)/%.o,$(LIB_SRC))
+
+TEST_SRC := $(wildcard tests/*.c)
+TEST_OBJ := $(patsubst %.c,$(OBJ_DIR)/%.o,$(TEST_SRC))
+TEST_BIN := $(BUILD_DIR)/test_auth_accounts
+# The test suite replaces the HTTP transport at link time, so no network or
+# Google credentials are needed.  Production binaries keep the real transport.
+TEST_WRAP := -Wl,--wrap=gs_http_request \
+             -Wl,--wrap=gs_http_request_with_options \
+             -Wl,--wrap=rename -Wl,--wrap=unlinkat
 
 # SSH linker wrappers
 SSH_WRAPS := \
@@ -90,12 +104,12 @@ comma := ,
 SSH_WRAP_FLAGS := $(foreach symbol,$(SSH_WRAPS),-Wl$(comma)--wrap=$(symbol))
 
 # Generate and include dependencies
-ALL_OBJ := $(OBJ)
+ALL_OBJ := $(OBJ) $(TEST_OBJ)
 DEPS    := $(ALL_OBJ:.o=.d)
 
 -include $(DEPS)
 
-.PHONY: all release debug clean install install-user uninstall
+.PHONY: all release debug clean install install-user uninstall test test-run
 
 # Build
 all: $(BIN)
@@ -115,9 +129,23 @@ $(OBJ_DIR)/%.o: %.c
 
 $(BIN): $(OBJ)
 	@mkdir -p $(@D)
-	$(CC) $(BUILD_CFLAGS) $(CFLAGS) $(LDFLAGS) \
+	$(CC) $(BUILD_CFLAGS) $(CFLAGS) $(LDFLAGS) $(BUILD_LDFLAGS) \
 		-o $@ $(OBJ) $(LDLIBS) $(PROJECT_LDLIBS)
 	@echo "Build successful: $@"
+
+# Unit tests: instrumented with ASan/UBSan and a linked HTTP stub.
+$(TEST_BIN): $(LIB_OBJ) $(TEST_OBJ)
+	@mkdir -p $(@D)
+	$(CC) $(BUILD_CFLAGS) $(CFLAGS) $(LDFLAGS) $(BUILD_LDFLAGS) \
+		-o $@ $(LIB_OBJ) $(TEST_OBJ) $(LDLIBS) $(PROJECT_LDLIBS) $(TEST_WRAP)
+	@echo "Test build successful: $@"
+
+test:
+	$(MAKE) BUILD=test test-run
+
+# LD_PRELOAD from the host must not shadow the ASan runtime.
+test-run: $(TEST_BIN)
+	LD_PRELOAD= ./$(TEST_BIN)
 
 # Install system-wide
 install: $(BIN)

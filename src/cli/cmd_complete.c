@@ -8,7 +8,6 @@ typedef struct {
 
 static const Candidate root_cmds[] = {
     { "accounts", NULL, "Manage Google Cloud Shell accounts" },
-    { "auth", NULL, "Manage Google authentication credentials" },
     { "completion", NULL, "Generate the autocompletion script for the specified shell" },
     { "config", NULL, "Manage gshell configuration" },
     { "cp", NULL, "Copy files between your machine and Cloud Shell" },
@@ -24,11 +23,6 @@ static const Candidate accounts_cmds[] = {
     { "default", NULL, "Set the default Google account" },
     { "list", NULL, "List registered Google accounts" },
     { "remove", NULL, "Remove a Google account" },
-};
-
-static const Candidate auth_cmds[] = {
-    { "login", NULL, "Log in to your Google account" },
-    { "logout", NULL, "Log out and remove saved credentials" },
 };
 
 static const Candidate config_cmds[] = {
@@ -176,11 +170,6 @@ int cmd_complete(char **args, size_t n, int no_desc)
             finish(4);
             return 0;
         }
-        if (strcmp(cmd, "auth") == 0) {
-            emit(auth_cmds, sizeof(auth_cmds) / sizeof(auth_cmds[0]), word, no_desc);
-            finish(4);
-            return 0;
-        }
         if (strcmp(cmd, "config") == 0) {
             emit(config_cmds, sizeof(config_cmds) / sizeof(config_cmds[0]), word, no_desc);
             finish(4);
@@ -199,7 +188,7 @@ int cmd_complete(char **args, size_t n, int no_desc)
     }
     /* Known leaf commands accept arbitrary arguments (file names etc.). */
     static const char *const leaves[] = {
-        "accounts", "cp", "forward", "get-mount-command", "run", "status", "auth", "config",
+        "accounts", "cp", "forward", "get-mount-command", "run", "status", "config",
         "completion", "help"
     };
     for (size_t i = 0; i < sizeof(leaves) / sizeof(leaves[0]); i++) {
