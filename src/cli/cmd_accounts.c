@@ -33,49 +33,95 @@ int cmd_accounts_list(void)
     return 0;
 }
 
-/* Optional argument lets us reject a duplicate before starting OAuth. */
+/* The optional hint lets us ask about a duplicate before starting OAuth.  The
+ * signed-in address is checked again afterwards, so a hint for one account can
+ * never authorize replacing a different account. */
 int cmd_accounts_add(const char *hint)
 {
     Accounts *a = accounts_current();
     if (a->load_err != 0 && a->load_err != GS_ERR_NO_CREDENTIALS) return -1;
+    char *confirmed = NULL; /* canonical address already approved for replacement */
+    char *display = NULL;   /* canonical address for the result message */
+
     if (hint && *hint) {
         size_t exact = accounts_find_exact(a, hint);
         if (exact != GS_ACCOUNTS_NPOS) {
-            gs_error_set("account %s is already registered", a->items[exact]);
-            return -1;
-        }
-        size_t *matches = gs_malloc((a->n + 1) * sizeof(*matches));
-        size_t nmatch = accounts_match_prefix(a, hint, matches, a->n);
-        if (nmatch > 1) {
-            gs_error_set("multiple accounts match \"%s\"; use a complete email address", hint);
+            int answer = accounts_confirm_replace(&cli_ctx.ui, a->items[exact]);
+            if (answer < 0) return -1;
+            if (answer == 0) {
+                ui_infof(&cli_ctx.ui, "Canceled.");
+                return 0;
+            }
+            confirmed = gs_strdup(a->items[exact]);
+        } else {
+            size_t *matches = gs_malloc((a->n + 1) * sizeof(*matches));
+            size_t nmatch = accounts_match_prefix(a, hint, matches, a->n);
+            if (nmatch > 1) {
+                gs_error_set("multiple accounts match \"%s\"; use a complete email address", hint);
+                free(matches);
+                return -1;
+            }
             free(matches);
-            return -1;
         }
-        free(matches);
     }
 
     Token tok;
     token_init(&tok);
     char *email = NULL;
     int rc = auth_login_into(&cli_ctx.ui, &tok, &email);
-    if (rc != 0) { token_free(&tok); free(email); return -1; }
+    if (rc != 0) {
+        token_free(&tok); free(email); free(confirmed);
+        return -1;
+    }
     if (!email || !*email) {
         token_free(&tok);
         free(email);
+        free(confirmed);
         gs_error_set("Google did not return an email address for the account");
         return -1;
     }
-    rc = accounts_add(a, &tok, email);
-    if (rc != 0) {
-        char *msg = gs_strdup(gs_error());
-        gs_error_set("could not add account: %s", msg);
-        free(msg);
+
+    size_t existing = accounts_find_exact(a, email);
+    if (existing != GS_ACCOUNTS_NPOS) {
+        /* accounts_replace() may reload the index under its lock, so keep a
+         * copy of the canonical spelling instead of holding an array index. */
+        display = gs_strdup(a->items[existing]);
+        /* Reuse the earlier answer only for the exact same account identity. */
+        if (!confirmed || !gs_email_equal(confirmed, email)) {
+            int answer = accounts_confirm_replace(&cli_ctx.ui, display);
+            if (answer < 0) {
+                token_free(&tok); free(email); free(confirmed); free(display);
+                return -1;
+            }
+            if (answer == 0) {
+                ui_infof(&cli_ctx.ui, "Canceled.");
+                token_free(&tok); free(email); free(confirmed); free(display);
+                return 0;
+            }
+        }
+        rc = accounts_replace(a, &tok, email);
+        if (rc != 0) {
+            char *msg = gs_strdup(gs_error());
+            gs_error_set("could not replace account: %s", msg ? msg : "unknown error");
+            free(msg);
+        } else {
+            ui_successf(&cli_ctx.ui, "Replaced account %s", display);
+        }
     } else {
-        ui_successf(&cli_ctx.ui, "Added account %s", email);
-        if (a->n == 1) ui_infof(&cli_ctx.ui, "Set as the default account.");
+        rc = accounts_add(a, &tok, email);
+        if (rc != 0) {
+            char *msg = gs_strdup(gs_error());
+            gs_error_set("could not add account: %s", msg);
+            free(msg);
+        } else {
+            ui_successf(&cli_ctx.ui, "Added account %s", email);
+            if (a->n == 1) ui_infof(&cli_ctx.ui, "Set as the default account.");
+        }
     }
     token_free(&tok);
     free(email);
+    free(confirmed);
+    free(display);
     return rc;
 }
 

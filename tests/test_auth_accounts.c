@@ -6,6 +6,9 @@
  */
 #include "../src/auth/accounts.h"
 #include "../src/auth/storage.h"
+#include "../src/cli/cli.h"
+#include "../src/utils/crypto.h"
+#include "../src/utils/duration.h"
 #include "../src/utils/http.h"
 #include "../src/utils/util.h"
 #include "../include/gshell.h"
@@ -629,6 +632,423 @@ static void test_parent_symlink_refusal(void)
     token_free(&tok);
 }
 
+/* ---------- replacement confirmation ----------
+ * stdin/stdout are process-wide, so these tests feed scripted input through
+ * freopen() and capture the prompt text from stderr.
+ */
+static int saved_err_fd = -1;
+
+static void begin_scripted_input(const char *input, char *out_path, size_t out_sz)
+{
+    char *in_path = gs_join_path(root_dir, "confirm-input-XXXXXX");
+    int fd = mkstemp(in_path);
+    if (fd < 0 || write(fd, input, strlen(input)) != (ssize_t)strlen(input)) {
+        fprintf(stderr, "cannot create scripted input: %s\n", strerror(errno));
+        exit(2);
+    }
+    close(fd);
+    if (!freopen(in_path, "r", stdin)) {
+        fprintf(stderr, "cannot redirect stdin: %s\n", strerror(errno));
+        exit(2);
+    }
+    unlink(in_path);
+    free(in_path);
+
+    char *out_tmpl = gs_join_path(root_dir, "confirm-output-XXXXXX");
+    if (strlen(out_tmpl) >= out_sz) exit(2);
+    strcpy(out_path, out_tmpl);
+    free(out_tmpl);
+    fd = mkstemp(out_path);
+    if (fd < 0) {
+        fprintf(stderr, "cannot create output capture: %s\n", strerror(errno));
+        exit(2);
+    }
+    close(fd);
+    saved_err_fd = dup(STDERR_FILENO);
+    if (!freopen(out_path, "w", stderr)) {
+        fprintf(stderr, "cannot redirect stderr: %s\n", strerror(errno));
+        exit(2);
+    }
+}
+
+static char *end_scripted_input(const char *out_path)
+{
+    fflush(stderr);
+    if (saved_err_fd >= 0) {
+        dup2(saved_err_fd, STDERR_FILENO);
+        close(saved_err_fd);
+        saved_err_fd = -1;
+    }
+    FILE *f = fopen(out_path, "rb");
+    unlink(out_path);
+    if (!f) return gs_strdup("");
+    char *buf = gs_malloc(16384);
+    size_t n = fread(buf, 1, 16383, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static char *read_token_content(const char *email)
+{
+    char *path = accounts_token_path(email);
+    FILE *f = fopen(path, "rb");
+    free(path);
+    if (!f) return NULL;
+    char *buf = gs_malloc(8192);
+    size_t n = fread(buf, 1, 8191, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static int count_token_temp_files(void)
+{
+    char *dir = accounts_dir();
+    DIR *d = opendir(dir);
+    int n = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strncmp(e->d_name, ".token.tmp.", sizeof(".token.tmp.") - 1) == 0) n++;
+        }
+        closedir(d);
+    }
+    free(dir);
+    return n;
+}
+
+static void test_confirm_replace_prompt(void)
+{
+    init_config("confirm_prompt");
+    Accounts a;
+    accounts_init(&a);
+    Token tok = test_token("replace@example.com");
+    CHECK(accounts_add(&a, &tok, "replace@example.com") == 0, "add: %s", gs_error());
+    token_free(&tok);
+
+    UI u;
+    ui_init(&u, 0, 1);
+    static const struct {
+        const char *input;
+        int want;
+        const char *name;
+        int retry;
+    } cases[] = {
+        { "y\n", 1, "y", 0 },
+        { "Y\n", 1, "uppercase Y", 0 },
+        { "yes\n", 1, "yes", 0 },
+        { "n\n", 0, "n", 0 },
+        { "N\n", 0, "uppercase N", 0 },
+        { "\n", 0, "empty input defaults to no", 0 },
+        { "maybe\ny\n", 1, "invalid then yes", 1 },
+        { "x\nn\n", 0, "invalid then no", 1 },
+        { "", 0, "EOF cancels", 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char out[4096];
+        begin_scripted_input(cases[i].input, out, sizeof(out));
+        int rc = accounts_confirm_replace(&u, "replace@example.com");
+        char *log = end_scripted_input(out);
+        CHECK(rc == cases[i].want, "%s: confirm returned %d, expected %d",
+              cases[i].name, rc, cases[i].want);
+        CHECK(strstr(log, "Account replace@example.com is already registered. "
+                          "Do you want to replace the existing account? [y/N]: ") != NULL,
+              "%s: exact prompt text was not shown", cases[i].name);
+        CHECK((strstr(log, "Please answer y or n.") != NULL) == !!cases[i].retry,
+              "%s: retry hint mismatch", cases[i].name);
+        free(log);
+    }
+    ui_destroy(&u);
+    accounts_free(&a);
+}
+
+static void test_accounts_replace_store(void)
+{
+    init_config("replace_store");
+    Accounts a;
+    accounts_init(&a);
+    Token one = test_token("one@example.com");
+    Token two = test_token("two@example.com");
+    CHECK(accounts_add(&a, &one, "one@example.com") == 0, "add one: %s", gs_error());
+    CHECK(accounts_add(&a, &two, "two@example.com") == 0, "add two: %s", gs_error());
+    CHECK(accounts_set_default(&a, "one@example.com") == 0, "set default: %s", gs_error());
+    CHECK(accounts_set_active(&a, "one@example.com") == 0, "set active: %s", gs_error());
+    char *def_before = gs_strdup(a.default_email);
+    char *act_before = gs_strdup(a.active_email);
+
+    /* A hand-edited index can carry a differently spelled duplicate. */
+    write_raw_token("One@Example.com", &one);
+    a.items = gs_realloc(a.items, (a.n + 1) * sizeof(*a.items));
+    a.items[a.n++] = gs_strdup("One@Example.com");
+    size_t n_before = a.n;
+
+    Token fresh = test_token("one@example.com");
+    free(fresh.access_token);
+    fresh.access_token = gs_strdup("REPLACEMENT_ACCESS_SENTINEL");
+    CHECK(accounts_replace(&a, &fresh, "ONE@example.com") == 0,
+          "replace failed: %s", gs_error());
+
+    char *content = read_token_content("one@example.com");
+    CHECK(content && strstr(content, "REPLACEMENT_ACCESS_SENTINEL") &&
+          !strstr(content, "TEST_ACCESS_SENTINEL"), "new credential was not installed");
+    CHECK(!file_exists("One@Example.com"), "stale spelling credential was not removed");
+    CHECK(a.n == n_before, "registry size changed during replacement");
+    CHECK(gs_streq(a.default_email, def_before) && gs_streq(a.active_email, act_before),
+          "default/active status was not preserved");
+    test_index_json_has("one@example.com", 1);
+    test_index_json_has("two@example.com", 1);
+
+    Accounts reloaded;
+    accounts_init(&reloaded);
+    CHECK(accounts_load(&reloaded) == 0 && reloaded.n == 2, "index corrupted by replacement");
+    accounts_free(&reloaded);
+    accounts_free(&a);
+    token_free(&fresh);
+    token_free(&one);
+    token_free(&two);
+    free(def_before);
+    free(act_before);
+    free(content);
+}
+
+static void test_accounts_replace_failures(void)
+{
+    init_config("replace_failure");
+    Accounts a;
+    accounts_init(&a);
+    Token old = test_token("one@example.com");
+    CHECK(accounts_add(&a, &old, "one@example.com") == 0, "add: %s", gs_error());
+    char *before = read_token_content("one@example.com");
+    Token fresh = test_token("one@example.com");
+    free(fresh.access_token);
+    fresh.access_token = gs_strdup("REPLACEMENT_ACCESS_SENTINEL");
+
+    mock_rename_fail = 1;
+    CHECK(accounts_replace(&a, &fresh, "one@example.com") == -1,
+          "rename failure was ignored");
+    mock_rename_fail = 0;
+    char *after = read_token_content("one@example.com");
+    CHECK(after && strcmp(before, after) == 0, "old credential lost on rename failure");
+    CHECK(a.n == 1 && gs_email_equal(a.items[0], "one@example.com"),
+          "registry changed on failure");
+    CHECK(count_token_temp_files() == 0, "staged token was left behind");
+    free(before);
+    free(after);
+    accounts_free(&a);
+
+    init_config("replace_symlink");
+    accounts_init(&a);
+    Token again = test_token("one@example.com");
+    CHECK(accounts_add(&a, &again, "one@example.com") == 0, "add: %s", gs_error());
+    char *outside = gs_join_path(root_dir, "outside.json");
+    CHECK(gs_write_file_private(outside, "{}", 0600) == 0, "outside file: %s", gs_error());
+    char *path = accounts_token_path("one@example.com");
+    CHECK(unlink(path) == 0, "unlink token: %s", strerror(errno));
+    CHECK(symlink(outside, path) == 0, "symlink token: %s", strerror(errno));
+    free(path);
+    CHECK(accounts_replace(&a, &fresh, "one@example.com") == -1,
+          "symlinked credential was accepted");
+    CHECK(access(outside, F_OK) == 0, "external symlink target was deleted");
+    CHECK(a.n == 1, "registry changed after symlink refusal");
+    accounts_free(&a);
+    token_free(&old);
+    token_free(&fresh);
+    token_free(&again);
+    free(outside);
+}
+
+static char *make_id_token(const char *email)
+{
+    char payload[1024];
+    snprintf(payload, sizeof(payload), "{\"email\":\"%s\"}", email);
+    char *enc = gs_b64url_encode((const unsigned char *)payload, strlen(payload));
+    char *out = NULL;
+    if (enc && asprintf(&out, "header.%s.signature", enc) < 0) out = NULL;
+    free(enc);
+    return out;
+}
+
+static void setup_cli(void)
+{
+    memset(&cli_ctx, 0, sizeof(cli_ctx));
+    ui_init(&cli_ctx.ui, 0, 1);
+}
+
+static void test_cmd_replace_auth_failure(void)
+{
+    init_config("cmd_replace_auth_fail");
+    Accounts *a = accounts_current();
+    Token old = test_token("prof@example.com");
+    CHECK(accounts_add(a, &old, "prof@example.com") == 0, "add: %s", gs_error());
+    char *before = read_token_content("prof@example.com");
+
+    setup_cli();
+    char out[4096];
+    mock_http(-1, 0, "");
+    begin_scripted_input("y\nCODE\n", out, sizeof(out));
+    int rc = cmd_accounts_add("prof@example.com");
+    char *log = end_scripted_input(out);
+    CHECK(rc == -1, "authentication failure was not reported");
+    CHECK(strstr(log, "Account prof@example.com is already registered. "
+                      "Do you want to replace the existing account? [y/N]: ") != NULL,
+          "replacement was not confirmed before authentication");
+    char *after = read_token_content("prof@example.com");
+    CHECK(after && strcmp(before, after) == 0,
+          "credential changed after failed authentication");
+    CHECK(a->n == 1 && gs_email_equal(a->items[0], "prof@example.com"),
+          "registry changed after failed authentication");
+    ui_destroy(&cli_ctx.ui);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    free(before);
+    free(after);
+    free(log);
+    token_free(&old);
+}
+
+static void test_cmd_replace_persistence_failure(void)
+{
+    init_config("cmd_replace_persist_fail");
+    Accounts *a = accounts_current();
+    Token old = test_token("prof@example.com");
+    CHECK(accounts_add(a, &old, "prof@example.com") == 0, "add: %s", gs_error());
+    char *before = read_token_content("prof@example.com");
+    char *id = make_id_token("prof@example.com");
+    char *body = NULL;
+    CHECK(id != NULL, "could not build test ID token");
+    CHECK(asprintf(&body,
+                   "{\"access_token\":\"TEST_NEW_ACCESS_SENTINEL\",\"token_type\":\"Bearer\","
+                   "\"expires_in\":3600,\"id_token\":\"%s\"}", id ? id : "") >= 0,
+          "could not build token response");
+
+    setup_cli();
+    char out[4096];
+    mock_http(0, 200, body);
+    mock_rename_fail = 1;
+    begin_scripted_input("y\nCODE\n", out, sizeof(out));
+    int rc = cmd_accounts_add("prof@example.com");
+    char *log = end_scripted_input(out);
+    mock_rename_fail = 0;
+    CHECK(rc == -1, "credential persistence failure was not reported");
+    CHECK(strstr(log, "Account prof@example.com is already registered. "
+                      "Do you want to replace the existing account? [y/N]: ") != NULL,
+          "replacement prompt missing");
+    char *after = read_token_content("prof@example.com");
+    CHECK(after && strcmp(before, after) == 0, "credential lost on persistence failure");
+    CHECK(a->n == 1 && gs_email_equal(a->items[0], "prof@example.com"),
+          "registry changed on persistence failure");
+    test_index_json_has("prof@example.com", 1);
+    CHECK(count_token_temp_files() == 0, "staged token was left behind");
+    ui_destroy(&cli_ctx.ui);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    free(before);
+    free(after);
+    free(body);
+    free(id);
+    free(log);
+    token_free(&old);
+}
+
+static void test_cmd_replace_success(void)
+{
+    init_config("cmd_replace_success");
+    Accounts *a = accounts_current();
+    Token old = test_token("prof@example.com");
+    CHECK(accounts_add(a, &old, "prof@example.com") == 0, "add: %s", gs_error());
+    CHECK(accounts_set_default(a, "prof@example.com") == 0, "set default: %s", gs_error());
+    CHECK(accounts_set_active(a, "prof@example.com") == 0, "set active: %s", gs_error());
+    char *def_before = gs_strdup(a->default_email);
+    char *id = make_id_token("prof@example.com");
+    char *body = NULL;
+    CHECK(id != NULL, "could not build test ID token");
+    CHECK(asprintf(&body,
+                   "{\"access_token\":\"TEST_NEW_ACCESS_SENTINEL\",\"token_type\":\"Bearer\","
+                   "\"expires_in\":3600,\"id_token\":\"%s\"}", id ? id : "") >= 0,
+          "could not build token response");
+
+    setup_cli();
+    char out[4096];
+    mock_http(0, 200, body);
+    /* Invalid input must be retried before the sign-in code is consumed. */
+    begin_scripted_input("maybe\ny\nCODE\n", out, sizeof(out));
+    int rc = cmd_accounts_add("prof@example.com");
+    char *log = end_scripted_input(out);
+    CHECK(rc == 0, "replacement failed: %s", gs_error());
+    CHECK(strstr(log, "Please answer y or n.") != NULL, "invalid answer was not retried");
+    char *content = read_token_content("prof@example.com");
+    CHECK(content && strstr(content, "TEST_NEW_ACCESS_SENTINEL") &&
+          !strstr(content, "TEST_ACCESS_SENTINEL_DO_NOT_LOG"),
+          "new credential was not installed");
+    CHECK(a->n == 1 && gs_email_equal(a->default_email, def_before) &&
+          gs_email_equal(a->active_email, def_before),
+          "default/active status changed on replacement");
+    CHECK(count_token_temp_files() == 0, "staged token was left behind");
+    ui_destroy(&cli_ctx.ui);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    free(def_before);
+    free(content);
+    free(body);
+    free(id);
+    free(log);
+    token_free(&old);
+}
+
+static void test_cmd_replace_declined(void)
+{
+    init_config("cmd_replace_declined");
+    Accounts *a = accounts_current();
+    Token old = test_token("prof@example.com");
+    CHECK(accounts_add(a, &old, "prof@example.com") == 0, "add: %s", gs_error());
+    char *before = read_token_content("prof@example.com");
+
+    setup_cli();
+    char out[4096];
+    begin_scripted_input("\n", out, sizeof(out));
+    int rc = cmd_accounts_add("prof@example.com");
+    char *log = end_scripted_input(out);
+    CHECK(rc == 0, "declining replacement should cancel cleanly");
+    CHECK(strstr(log, "Canceled.") != NULL, "cancellation was not reported");
+    char *after = read_token_content("prof@example.com");
+    CHECK(after && strcmp(before, after) == 0, "declining replacement changed credentials");
+    CHECK(mock.calls == 0, "authentication started after cancellation");
+    ui_destroy(&cli_ctx.ui);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    free(before);
+    free(after);
+    free(log);
+    token_free(&old);
+}
+
+static void expect_duration(double seconds, const char *want)
+{
+    char *got = gs_format_duration(seconds);
+    CHECK(got && strcmp(got, want) == 0,
+          "duration %g: got '%s', expected '%s'", seconds, got ? got : "(null)", want);
+    free(got);
+}
+
+static void test_duration_formatting(void)
+{
+    expect_duration(0.0, "Less than a second");
+    expect_duration(0.999, "Less than a second");
+    expect_duration(-5.0, "Less than a second");
+    expect_duration(1.0, "1 second");
+    expect_duration(20.0, "20 seconds");
+    expect_duration(59.9, "59 seconds");
+    expect_duration(60.0, "1 minute");
+    expect_duration(140.0, "2 minutes and 20 seconds");
+    expect_duration(3600.0, "1 hour");
+    expect_duration(3900.0, "1 hour and 5 minutes");
+    expect_duration(86400.0, "1 day");
+    expect_duration(93600.0, "1 day and 2 hours");
+    expect_duration(90061.0, "1 day and 1 hour and 1 minute and 1 second");
+    CHECK(gs_elapsed_seconds() >= 0.0, "monotonic elapsed time went negative");
+}
+
 int main(void)
 {
     test_add_list_select();
@@ -645,7 +1065,15 @@ int main(void)
     test_commit_failures();
     test_parent_symlink_refusal();
     test_null_pointers_and_repeat();
+    test_confirm_replace_prompt();
+    test_accounts_replace_store();
+    test_accounts_replace_failures();
+    test_cmd_replace_auth_failure();
+    test_cmd_replace_persistence_failure();
+    test_cmd_replace_success();
+    test_cmd_replace_declined();
+    test_duration_formatting();
 
-    printf("auth/account tests: %d checks, %d failed\n", checks_run, checks_failed);
+    printf("gshell unit tests: %d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;
 }

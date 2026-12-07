@@ -759,6 +759,92 @@ static int write_token(const Token *tok, const char *email)
     return rc;
 }
 
+/* Accept "y"/"Y" and "yes" (any case), and likewise for "no". */
+static int answer_is(const char *answer, char first, const char *rest)
+{
+    if (!answer || tolower((unsigned char)answer[0]) != first) return 0;
+    const char *p = answer + 1;
+    if (!*p) return 1; /* the single letter is always accepted */
+    for (const char *r = rest; *r; r++, p++) {
+        if (!*p || tolower((unsigned char)*p) != *r) return 0;
+    }
+    return !*p;
+}
+
+/* Interactive replacement confirmation.  This belongs to the account store
+ * rather than to any one command: every registration path must ask the exact
+ * same question with the exact same input rules.  Returns 1 when the user
+ * confirms, 0 when they decline or input ends (no data is touched), and -1 on
+ * a read error (gs_error() is set). */
+int accounts_confirm_replace(UI *u, const char *email)
+{
+    if (!u || !email || !*email) {
+        gs_error_set("invalid replacement confirmation arguments");
+        return -1;
+    }
+    for (;;) {
+        char *label = NULL;
+        if (asprintf(&label,
+                     "Account %s is already registered. Do you want to replace the existing account? [y/N]: ",
+                     email) < 0) {
+            gs_error_set("failed to format replacement prompt");
+            return -1;
+        }
+        char *answer = NULL;
+        int rc = ui_prompt(u, label, &answer);
+        free(label);
+        if (rc != 0) {
+            free(answer);
+            if (ferror(stdin)) {
+                clearerr(stdin);
+                gs_error_set("failed to read replacement confirmation");
+                return -1;
+            }
+            return 0; /* EOF: default to No, leaving the account untouched. */
+        }
+        int yes = answer_is(answer, 'y', "es");
+        int no = !answer || !*answer || answer_is(answer, 'n', "o");
+        free(answer);
+        if (yes) return 1;
+        if (no) return 0;
+        ui_infof(u, "Please answer y or n.");
+    }
+}
+
+/* Write a credential to a private sibling temp file.  A failed write or a
+ * crash before rename() cannot truncate the currently registered token. */
+static char *stage_token(const Token *tok, const char *email)
+{
+    if (accounts_prepare_dir() != 0) return NULL;
+    char *dir = accounts_dir();
+    char *tmpl = NULL;
+    if (asprintf(&tmpl, "%s/.token.tmp.XXXXXX", dir) < 0) {
+        gs_error_set("failed to allocate temporary token path");
+        free(dir);
+        return NULL;
+    }
+    free(dir);
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        gs_error_set("failed to create temporary token file: %s", strerror(errno));
+        free(tmpl);
+        return NULL;
+    }
+    char *json = auth_serialize_token(tok, email);
+    int rc = json ? gs_write_fd_private(fd, json, 0600) : -1;
+    free(json);
+    if (close(fd) != 0 && rc == 0) {
+        gs_error_set("failed to close temporary token file: %s", strerror(errno));
+        rc = -1;
+    }
+    if (rc != 0) {
+        (void)gs_unlink_regular_file(tmpl);
+        free(tmpl);
+        return NULL;
+    }
+    return tmpl;
+}
+
 int accounts_add(Accounts *a, const Token *tok, const char *email)
 {
     if (!a || !email || !*email) {
@@ -887,6 +973,114 @@ static int token_file_state(const char *path, int *present)
     if (errno == ENOENT) { *present = 0; return 0; }
     gs_error_set("failed to inspect credential file %s: %s", path, strerror(errno));
     return -1;
+}
+
+/* Replace the credentials of an account that is already registered.
+ *
+ * The account identity is unchanged, so the index (and with it the default and
+ * active selections) is never rewritten: there is no index to corrupt.  The
+ * new token is fsynced into a private temp file and installed with rename(),
+ * which is atomic; until that point the old credential is byte-for-byte
+ * intact.  Any alternative spelling of the same address in a hand-edited
+ * index is cleaned up only after the commit. */
+int accounts_replace(Accounts *a, const Token *tok, const char *email)
+{
+    if (!a || !tok || !email || !*email) {
+        gs_error_set("invalid replacement arguments");
+        return -1;
+    }
+    if (accounts_lock() != 0) return -1;
+
+    int rc = -1;
+    char *canonical = NULL;
+    char *target = NULL;
+    char *tmp = NULL;
+    char *dir = NULL;
+    char **paths = NULL;
+    size_t nfiles = 0;
+    char *failure = NULL;
+
+    /* OAuth can take a long time; re-read the index under the lock so we never
+     * write credentials for an account another process removed meanwhile. */
+    if (a == accounts_current()) {
+        char *active = a->active_email ? gs_strdup(a->active_email) : NULL;
+        accounts_load(a);
+        if (active) {
+            if (accounts_find_exact(a, active) != GS_ACCOUNTS_NPOS) a->active_email = active;
+            else free(active);
+        }
+        if (a->load_err != 0 && a->load_err != GS_ERR_NO_CREDENTIALS) goto done;
+    }
+
+    size_t idx = accounts_find_exact(a, email);
+    if (idx == GS_ACCOUNTS_NPOS) {
+        gs_error_set("account %s is not registered", email);
+        goto done;
+    }
+    canonical = gs_strdup(a->items[idx]);
+    target = accounts_token_path(canonical);
+
+    /* Refuse symlinks and collect every distinct credential file belonging to
+     * this account, including stale spellings from a hand-edited index. */
+    paths = gs_malloc(a->n * sizeof(*paths));
+    for (size_t i = 0; i < a->n; i++) {
+        if (!gs_email_equal(a->items[i], canonical)) continue;
+        char *path = accounts_token_path(a->items[i]);
+        int seen = 0;
+        for (size_t j = 0; j < nfiles; j++) {
+            if (strcmp(paths[j], path) == 0) { seen = 1; break; }
+        }
+        if (seen) { free(path); continue; }
+        int present = 0;
+        if (token_file_state(path, &present) != 0) { free(path); goto done; }
+        if (!present && strcmp(path, target) != 0) { free(path); continue; }
+        paths[nfiles++] = path;
+    }
+
+    tmp = stage_token(tok, canonical);
+    if (!tmp) goto done;
+
+    dir = accounts_dir();
+    /* Commit point: the new, complete credential replaces the old one in a
+     * single rename.  No index write is needed, so default/active survive. */
+    if (rename(tmp, target) != 0) {
+        gs_error_set("could not replace credentials: %s", strerror(errno));
+        goto done;
+    }
+    free(tmp);
+    tmp = NULL;
+
+    if (gs_fsync_dir(dir) != 0 && !failure) failure = gs_strdup(gs_error());
+    for (size_t j = 0; j < nfiles; j++) {
+        if (strcmp(paths[j], target) == 0) continue;
+        if (gs_unlink_regular_file(paths[j]) != 0 && !failure)
+            failure = gs_strdup(gs_error());
+    }
+    if (gs_fsync_dir(dir) != 0 && !failure) failure = gs_strdup(gs_error());
+    a->load_err = 0;
+    rc = 0;
+
+    if (failure) {
+        char *msg = gs_strdup(gs_error());
+        gs_error_set("account %s replaced, but cleanup failed: %s (%s)",
+                     canonical, failure, msg ? msg : "unknown error");
+        free(msg);
+        free(failure);
+        rc = -1;
+    }
+
+done:
+    if (tmp) (void)gs_unlink_regular_file(tmp);
+    free(tmp);
+    if (paths) {
+        for (size_t j = 0; j < nfiles; j++) free(paths[j]);
+    }
+    free(paths);
+    free(dir);
+    free(target);
+    free(canonical);
+    accounts_unlock();
+    return rc;
 }
 
 /* Revocation first, then a two-phase local commit:

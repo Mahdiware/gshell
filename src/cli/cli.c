@@ -5,6 +5,7 @@
 #include "../auth/accounts.h"
 #include "../session/keep_alive.h"
 #include "../terminal/selector.h"
+#include "../utils/duration.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -582,6 +583,15 @@ static int is_accounts_cmd(CmdId cmd)
            cmd == CMD_ACCOUNTS_REMOVE;
 }
 
+/* Shell-completion generation is CLI infrastructure, not a GShell execution:
+ * it emits a script and exits immediately, like --help and --version. */
+static int is_completion_cmd(CmdId cmd)
+{
+    return cmd == CMD_COMPLETION || cmd == CMD_COMPLETION_BASH ||
+           cmd == CMD_COMPLETION_ZSH || cmd == CMD_COMPLETION_FISH ||
+           cmd == CMD_COMPLETION_POWERSHELL;
+}
+
 /* Commands that act on a Cloud Shell connection need a resolved account.
  * Auth/login, account management, config, completion and help do not. */
 static int requires_account(CmdId cmd)
@@ -655,6 +665,30 @@ static int select_account(CmdId cmd, Parsed *p)
     return rc;
 }
 
+/* Every invocation leaves through this one place: the CLI context is released
+ * and, for commands that actually ran, the elapsed-time summary is printed
+ * exactly once.  --help/--version and the hidden completion protocol pass
+ * show_duration = 0 because they exit before normal execution. */
+static int finish(int rc, int show_duration, Parsed *p, char **rest, char **argv,
+                  int ui_ready)
+{
+    if (ui_ready) ui_destroy(&cli_ctx.ui);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    if (p) {
+        free(p->pending_error);
+        free(p->pos);
+    }
+    if (rest && rest != argv + 1) free(rest);
+    if (show_duration) {
+        /* Remote commands may leave a partial line on a line-buffered stdout;
+         * flush it before writing the summary to stderr. */
+        fflush(stdout);
+        gs_print_elapsed(stderr);
+    }
+    return rc < 0 ? 1 : rc;
+}
+
 int cli_main(int argc, char **argv)
 {
     /* The hidden completion protocol receives arguments verbatim; in
@@ -676,42 +710,28 @@ int cli_main(int argc, char **argv)
         unknown_command_error(legacy_unknown);
         fprintf(stderr, "Error: %s\n", gs_error());
         free(legacy_unknown);
-        if (rest != argv + 1) free(rest);
-        return 1;
+        return finish(1, 1, NULL, rest, argv, 0);
     }
 
     Parsed p;
     if (parse((int)nrest, rest, cmd, &p) != 0) {
         fprintf(stderr, "Error: %s\n", gs_error());
-        free(p.pending_error);
-        free(p.pos);
-        if (rest != argv + 1) free(rest);
-        return 1;
+        return finish(1, 1, &p, rest, argv, 0);
     }
     if (p.pending_error) {
         fprintf(stderr, "Error: %s\n", p.pending_error);
-        free(p.pending_error);
-        free(p.pos);
-        if (rest != argv + 1) free(rest);
-        return 1;
+        return finish(1, 1, &p, rest, argv, 0);
     }
 
     /* Help is checked before version, and --help is valid on every command. */
     if (p.help) {
         init_context(&p);
         if (cmd == CMD_HELP) handle_help(&p); else print_help_for(cmd);
-        free(cli_ctx.project);
-        free(p.pending_error);
-        free(p.pos);
-        if (rest != argv + 1) free(rest);
-        return 0;
+        return finish(0, 0, &p, rest, argv, 1);
     }
     if (cmd == CMD_ROOT && p.version) {
         printf("gshell version %s\n", GS_VERSION);
-        free(p.pending_error);
-        free(p.pos);
-        if (rest != argv + 1) free(rest);
-        return 0;
+        return finish(0, 0, &p, rest, argv, 0);
     }
 
     init_context(&p);
@@ -728,9 +748,5 @@ int cli_main(int argc, char **argv)
         fprintf(stderr, "Error: %s\n", gs_error());
         rc = 1;
     }
-    free(cli_ctx.project);
-    free(p.pending_error);
-    free(p.pos);
-    if (rest != argv + 1) free(rest);
-    return rc < 0 ? 1 : rc;
+    return finish(rc, !is_completion_cmd(cmd), &p, rest, argv, 1);
 }

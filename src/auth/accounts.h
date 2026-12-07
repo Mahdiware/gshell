@@ -79,10 +79,17 @@ size_t accounts_find_exact(const Accounts *a, const char *email);
 size_t accounts_match_prefix(const Accounts *a, const char *prefix,
                              size_t *out, size_t cap);
 
+/* Interactive confirmation for an already registered account.  Returns 1 for
+ * yes, 0 for no/EOF (nothing was changed), -1 for a read error. */
+int accounts_confirm_replace(UI *u, const char *email);
+
 /* Mutations. accounts_add refuses duplicates, accounts_ensure does not.
+ * accounts_replace installs a new credential atomically for an existing
+ * account without rewriting the index (default/active are preserved).
  * accounts_remove revokes first and only then deletes local data; on any
  * revocation or filesystem failure it leaves the account untouched. */
 int accounts_add(Accounts *a, const Token *tok, const char *email);
+int accounts_replace(Accounts *a, const Token *tok, const char *email);
 int accounts_ensure(Accounts *a, const char *email);
 int accounts_remove(Accounts *a, const char *email);
 int accounts_set_default(Accounts *a, const char *email);
