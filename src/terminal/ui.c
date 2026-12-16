@@ -224,27 +224,25 @@ static Step *step_start(UI *u, const char *label, int spinner)
     s->label = gs_strdup(label);
     clock_gettime(CLOCK_MONOTONIC, &s->start);
     s->active = 1;
-    s->spinner = spinner;
+    /* Quiet commands (gshell run) keep the Step for progress accounting but
+     * never start a spinner thread and never render a line. */
+    s->spinner = u->quiet_ready ? 0 : spinner;
     s->tty = u->err_tty;
     s->cols = 80;
-    if (s->tty) {
-        int cols = 80, rows = 24;
-        if (tty_size(STDERR_FILENO, &cols, &rows) == 0 && cols > 0) s->cols = cols;
-        if (s->spinner) {
+    pthread_mutex_init(&s->mu, NULL);
+    if (!u->quiet_ready) {
+        if (s->tty) {
+            int cols = 80, rows = 24;
+            if (tty_size(STDERR_FILENO, &cols, &rows) == 0 && cols > 0) s->cols = cols;
             render_step(s);
-            pthread_mutex_init(&s->mu, NULL);
-            pthread_create(&s->thread, NULL, spin_thread, s);
+            if (s->spinner) pthread_create(&s->thread, NULL, spin_thread, s);
         } else {
-            pthread_mutex_init(&s->mu, NULL);
-            render_step(s);
+            write_err(u, "%s...\n", label);
         }
-    } else {
-        pthread_mutex_init(&s->mu, NULL);
-        write_err(u, "%s...\n", label);
-    }
-    if (s->tty) {
-        progress_tty = 1;
-        progress_active = 1;
+        if (s->tty) {
+            progress_tty = 1;
+            progress_active = 1;
+        }
     }
     return s;
 }
@@ -260,14 +258,16 @@ void ui_step_update(Step *s, const char *status)
     int changed = 1;
     if (status && s->status && strcmp(status, s->status) == 0) changed = 0;
     if (!s->tty) {
-        /* Pipes and log files get ordinary line-based messages only. */
-        if (changed && status && *status) write_err(s->ui, "%s\n", status);
+        /* Pipes and log files get ordinary line-based messages only; quiet
+         * commands keep the status for accounting but emit no text. */
+        if (changed && status && *status && !s->ui->quiet_ready)
+            write_err(s->ui, "%s\n", status);
     }
     if (changed) {
         free(s->status);
         s->status = status && *status ? gs_strdup(status) : NULL;
     }
-    if (s->tty && changed) render_step(s);
+    if (s->tty && changed && !s->ui->quiet_ready) render_step(s);
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -304,9 +304,10 @@ static void step_finish_impl(Step *s, int ok, const char *final_label, int silen
             else
                 write_err(s->ui, "%s\n", ok ? "done." : "failed.");
         }
-    } else if (s->tty) {
+    } else if (s->tty && !s->ui->quiet_ready) {
         /* Erase the spinner line, but emit no final text: no success line,
-         * no duration and no "done." placeholder on non-TTY streams. */
+         * no duration and no "done." placeholder on non-TTY streams.  A
+         * quiet command never rendered a line, so there is nothing to clear. */
         write_err(s->ui, "\r\033[K");
     }
 

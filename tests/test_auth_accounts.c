@@ -1997,6 +1997,8 @@ static void check_no_success_noise(const char *out, const char *err)
         "Cloud Shell ready",
         "Cloud Shell session established successfully",
         "Elapsed time",
+        "Checking SSH connectivity",
+        "done.",
         "✓"
     };
     for (size_t i = 0; i < sizeof(banned) / sizeof(banned[0]); i++) {
@@ -2105,6 +2107,18 @@ static void test_step_finish_silent(void)
     log = end_scripted_input(out);
     CHECK(strstr(log, "Cloud Shell ready") != NULL,
           "normal finish lost the label other commands rely on: '%s'", log);
+    free(log);
+    ui_destroy(&u);
+
+    /* A quiet step emits no start line, no status line and no final line. */
+    ui_init(&u, 0, 1);
+    u.quiet_ready = 1;
+    begin_scripted_input("", out, sizeof(out));
+    Step *silent = ui_step_start_static(&u, "Checking SSH connectivity");
+    ui_step_update(silent, "retrying in 1s (attempt 2)");
+    ui_step_finish_silent(silent);
+    log = end_scripted_input(out);
+    CHECK(*log == '\0', "quiet step wrote output: '%s'", log);
     free(log);
     ui_destroy(&u);
 }
