@@ -24,7 +24,7 @@ int cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_r
 
     SSHClient ssh;
     memset(&ssh, 0, sizeof(ssh));
-    int rc = connect_cloud_shell(&ssh);
+    int rc = connect_cloud_shell(&ssh, 1);
     if (rc != 0) { sv_free(&sources); return rc; }
     SFTPClient sftp;
     memset(&sftp, 0, sizeof(sftp));

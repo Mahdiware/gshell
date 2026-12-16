@@ -57,6 +57,11 @@ void cloud_client_free(CloudClient *c);
 
 /* The account email embedded in the environment resource name. */
 char *environment_account(const Environment *e);
+/* Verify that an environment returned by the API belongs to `email`.  An
+ * environment that does not report a concrete account is unverifiable, not
+ * a mismatch (the API sometimes answers with "users/me/...").  Returns -1
+ * with gs_error() set only on a confirmed mismatch. */
+int cloud_environment_account_check(const Environment *e, const char *email);
 
 int cloud_get_environment(CloudClient *c, Environment *out);
 int cloud_add_public_key(CloudClient *c, const char *public_key, Operation *out);

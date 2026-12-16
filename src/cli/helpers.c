@@ -123,7 +123,7 @@ int verify_ssh_connectivity(ConnectionInfo *info, UI *ui, RetryState *retry,
     return -1;
 }
 
-int connect_cloud_shell(SSHClient *out)
+int connect_cloud_shell(SSHClient *out, int announce)
 {
     ConnectionInfo info;
     memset(&info, 0, sizeof(info));
@@ -139,9 +139,16 @@ int connect_cloud_shell(SSHClient *out)
         connection_free(&info);
         return rc;
     }
-    /* Clear the in-place progress line before printing the permanent result. */
-    ui_step_finish(step, 1, NULL);
-    ui_successf(&cli_ctx.ui, "Cloud Shell session established successfully.");
+    /* Clear the in-place progress line before printing any permanent result.
+     * The success banner is opt-in: only interactive, transfer and forwarding
+     * commands announce the connection.  Diagnostics and `run` stay quiet so
+     * their output is the data the user asked for. */
+    if (cli_ctx.ui.quiet_ready)
+        ui_step_finish_silent(step); /* no final text, no "done." on pipes */
+    else
+        ui_step_finish(step, 1, NULL);
+    if (announce)
+        ui_successf(&cli_ctx.ui, "Cloud Shell session established successfully.");
     connection_free(&info);
 
     if (!out) { ssh_close(&ssh); return -1; }

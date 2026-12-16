@@ -42,7 +42,10 @@ int cmd_complete(char **args, size_t n, int no_desc);
 /* Shared helpers used by the command implementations. */
 int resolve_project(char **project);
 int prepare_cloud_shell(ConnectionInfo *out);
-int connect_cloud_shell(SSHClient *out);
+/* Connect once and reuse the resulting session.  `announce` prints the
+ * "session established" line for interactive/transfer commands only;
+ * diagnostic and remote-command paths stay quiet. */
+int connect_cloud_shell(SSHClient *out, int announce);
 /* Verify SSH connectivity using the shared retry policy.  On success the
  * connected client is returned in `out` and reused for the session. */
 int verify_ssh_connectivity(ConnectionInfo *info, UI *ui, RetryState *retry,

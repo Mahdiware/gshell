@@ -77,11 +77,19 @@ Run a remote command:
 gshell run "git status"
 ```
 
-Check the environment:
+Check the environment, account ownership and remote identity:
 
 ``` sh
 gshell status
 ```
+
+`status` reports the selected GShell account, the account named by the Cloud
+Shell API, the SSH login, the remote Linux username and the active `gcloud`
+account. The remote Linux username is derived from the Google account (it is
+unrelated to your local username), and a configured Cloud project is not proof
+of account identity. GShell treats a mismatch between the selected account,
+the API environment and `gcloud config get-value account` as a failure rather
+than reporting success.
 
 Copy files:
 
@@ -102,7 +110,7 @@ gshell cp remote:~/file.txt ./
   `gshell run <command>`              Execute a remote command
   `gshell cp <source> <dest>`         Transfer files using SFTP
   `gshell forward <spec>`             Forward local TCP ports
-  `gshell status`                     Show Cloud Shell environment status
+  `gshell status`                     Show Cloud Shell status and identity diagnostics
   `gshell config show`                Show configuration
   `gshell config set <key> <value>`   Update configuration
   `gshell get-mount-command <dir>`    Print an SSHFS mount command

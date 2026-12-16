@@ -36,7 +36,7 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
           "  gshell forward 2244 2243 2255  # three identical-port forwards\n"
           "  gshell mahdiware                # connect using an account prefix\n"
           "  gshell run \"git status\"         # run a command in Cloud Shell\n"
-          "  gshell status                   # show environment details\n"
+          "  gshell status                   # show environment and identity details\n"
           "  gshell cp ./project remote:~/   # copy files to Cloud Shell\n\n", out);
     fputs(commands, out);
     fputs("\nFlags:\n", out);
@@ -212,7 +212,11 @@ void print_forward_help(void)
 
 void print_status_help(void)
 {
-    fputs("Show your Cloud Shell environment status\n\n", stdout);
+    fputs("Show your Cloud Shell environment status, account ownership and remote\n"
+          "identity diagnostics.\n\n"
+          "The selected account, the account named by the Cloud Shell API and the\n"
+          "active gcloud account are compared. A Linux username or a Cloud project\n"
+          "alone is never treated as proof of a Google identity.\n\n", stdout);
     fputs("Usage:\n  gshell status [flags]\n\n", stdout);
     fputs("Flags:\n  -h, --help   help for status\n\n", stdout);
     fputs(global_flags, stdout);

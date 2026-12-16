@@ -271,7 +271,7 @@ void ui_step_update(Step *s, const char *status)
     pthread_mutex_unlock(&s->mu);
 }
 
-void ui_step_finish(Step *s, int ok, const char *final_label)
+static void step_finish_impl(Step *s, int ok, const char *final_label, int silent)
 {
     if (!s || !s->active) return;
     pthread_mutex_lock(&s->mu);
@@ -284,30 +284,46 @@ void ui_step_finish(Step *s, int ok, const char *final_label)
     progress_active = 0;
     progress_tty = 0;
 
-    if (s->tty) {
-        write_err(s->ui, "\r\033[K");
-        if (final_label && *final_label) {
-            char *d = ui_short_duration(elapsed(s));
-            char plain[1024], shown[1024];
-            snprintf(plain, sizeof(plain), "✓ %s (%s)", final_label, d);
-            gs_fit_columns(plain, s->cols > 2 ? s->cols - 1 : 1, shown, sizeof(shown));
-            if (s->ui->color)
-                write_err(s->ui, "\033[32m%s\033[0m\n", shown);
+    if (!silent) {
+        if (s->tty) {
+            write_err(s->ui, "\r\033[K");
+            if (final_label && *final_label) {
+                char *d = ui_short_duration(elapsed(s));
+                char plain[1024], shown[1024];
+                snprintf(plain, sizeof(plain), "✓ %s (%s)", final_label, d);
+                gs_fit_columns(plain, s->cols > 2 ? s->cols - 1 : 1, shown, sizeof(shown));
+                if (s->ui->color)
+                    write_err(s->ui, "\033[32m%s\033[0m\n", shown);
+                else
+                    write_err(s->ui, "%s\n", shown);
+                free(d);
+            }
+        } else {
+            if (final_label && *final_label)
+                write_err(s->ui, "%s\n", final_label);
             else
-                write_err(s->ui, "%s\n", shown);
-            free(d);
+                write_err(s->ui, "%s\n", ok ? "done." : "failed.");
         }
-    } else {
-        if (final_label && *final_label)
-            write_err(s->ui, "%s\n", final_label);
-        else
-            write_err(s->ui, "%s\n", ok ? "done." : "failed.");
+    } else if (s->tty) {
+        /* Erase the spinner line, but emit no final text: no success line,
+         * no duration and no "done." placeholder on non-TTY streams. */
+        write_err(s->ui, "\r\033[K");
     }
 
     free(s->status);
     free(s->label);
     pthread_mutex_destroy(&s->mu);
     free(s);
+}
+
+void ui_step_finish(Step *s, int ok, const char *final_label)
+{
+    step_finish_impl(s, ok, final_label, 0);
+}
+
+void ui_step_finish_silent(Step *s)
+{
+    step_finish_impl(s, 1, NULL, 1);
 }
 
 /* ---------- formatting ---------- */

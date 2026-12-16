@@ -59,7 +59,7 @@ int cmd_session(void)
     int timing = cli_ctx.time_session;
     if (timing) gs_session_timer_start();
 
-    int rc = connect_cloud_shell(&ssh);
+    int rc = connect_cloud_shell(&ssh, 1);
     if (rc != 0) {
         /* The connection was never established: this is not a completed
          * interactive session, so no banner and no elapsed time. */
@@ -106,7 +106,7 @@ int cmd_forward(char **args, size_t n)
 
     SSHClient ssh;
     memset(&ssh, 0, sizeof(ssh));
-    rc = connect_cloud_shell(&ssh);
+    rc = connect_cloud_shell(&ssh, 1);
     if (rc != 0) { keep_alive_settings_free(&ka); free(project); return rc; }
 
     PortForwardManager *pf = port_forward_manager_new(&ssh);
@@ -133,7 +133,12 @@ int cmd_run(char **args, size_t n)
     if (resolve_project(&project) != 0) return -1;
     SSHClient ssh;
     memset(&ssh, 0, sizeof(ssh));
-    int rc = connect_cloud_shell(&ssh);
+    /* No success banner, readiness line, elapsed time or decorative output
+     * for ordinary remote command execution: stdout and stderr below are the
+     * entire output, exactly as the remote command produced them.  This is
+     * reset for every invocation by ui_init(). */
+    cli_ctx.ui.quiet_ready = 1;
+    int rc = connect_cloud_shell(&ssh, 0);
     if (rc != 0) { free(project); return rc; }
     char *command = gs_strjoin(args, n, " ");
     int trc = ssh_run_command(&ssh, command, project);

@@ -41,8 +41,21 @@ int cloud_client_init(CloudClient *c)
         gs_error_set("request to cloudshell failed: Get \"%s/%s\": %s",
                      CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT, msg);
         free(msg);
+        return rc;
     }
-    return rc;
+    /* The token and the process-local selection must name the same Google
+     * account.  auth_get_token() loads the selected account's credentials,
+     * but check here as well so a stale active_email can never send one
+     * account's OAuth token to another account's environment. */
+    Accounts *a = accounts_current();
+    if (a && a->active_email && *a->active_email && c->token.email && *c->token.email &&
+        !gs_email_equal(a->active_email, c->token.email)) {
+        gs_error_set("account mismatch: selected %s but loaded credentials belong to %s",
+                     a->active_email, c->token.email);
+        cloud_client_free(c);
+        return -1;
+    }
+    return 0;
 }
 
 void cloud_client_free(CloudClient *c)
@@ -106,10 +119,12 @@ static int refresh_token(CloudClient *c)
  * always targets the account resolved by the centralized selector. */
 static char *environment_name(CloudClient *c)
 {
-    const char *email = NULL;
+    /* The OAuth token is authoritative for the API request: it determines
+     * which user the service may act as.  The process-local selection is only
+     * a fallback for a token that predates the canonical-email binding. */
+    const char *email = (c->token.email && *c->token.email) ? c->token.email : NULL;
     Accounts *a = accounts_current();
-    if (a && a->active_email && *a->active_email) email = a->active_email;
-    else if (c->token.email && *c->token.email) email = c->token.email;
+    if (!email && a && a->active_email && *a->active_email) email = a->active_email;
     if (!email || !*email || strchr(email, '/') || strchr(email, ' ')) {
         char *fallback = NULL;
         if (asprintf(&fallback, "%s/%s", CLOUDSHELL_BASE, DEFAULT_ENVIRONMENT) < 0) return NULL;
@@ -205,6 +220,19 @@ char *environment_account(const Environment *e)
     size_t n = (size_t)(sep - rest);
     if (n == 2 && strncmp(rest, "me", 2) == 0) return gs_strdup("");
     return gs_strndup(rest, n);
+}
+
+int cloud_environment_account_check(const Environment *e, const char *email)
+{
+    char *api_account = environment_account(e);
+    if (!api_account || !*api_account) { free(api_account); return 0; }
+    int match = email && *email && gs_email_equal(api_account, email);
+    if (!match) {
+        gs_error_set("Cloud Shell environment belongs to %s, but %s is selected",
+                     api_account, email && *email ? email : "(no account selected)");
+    }
+    free(api_account);
+    return match ? 0 : -1;
 }
 
 static void parse_environment(Environment *out, Json *j)
@@ -506,6 +534,18 @@ int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out)
         keymanager_free(&km); free(priv_path); free(pub_str);
         return -1;
     }
+    /* Refuse to authorize a key on an environment that the API says belongs
+     * to a different Google account.  Without this check a stale or spoofed
+     * resource name could silently redirect the connection. */
+    const char *selected = (c->token.email && *c->token.email) ? c->token.email : NULL;
+    if (!selected) {
+        Accounts *a = accounts_current();
+        if (a && a->active_email) selected = a->active_email;
+    }
+    if (cloud_environment_account_check(&env, selected) != 0) {
+        environment_free(&env); keymanager_free(&km); free(priv_path); free(pub_str);
+        return -1;
+    }
 
     int has_key = 0;
     for (size_t i = 0; i < env.public_keys.n; i++) {
@@ -540,7 +580,15 @@ int cloud_prepare(CloudClient *c, UI *ui, ConnectionInfo *out)
         operation_free(&op);
         free(access_token);
         c->step = NULL;
-        if (step) ui_step_finish(step, rc == 0, rc == 0 ? "Cloud Shell ready" : NULL);
+        if (step) {
+            /* `gshell run` never prints a readiness/success line: remote
+             * stdout/stderr are its only output.  Other commands keep the
+             * established "Cloud Shell ready (…)" progress result. */
+            if (ui && ui->quiet_ready)
+                ui_step_finish_silent(step);
+            else
+                ui_step_finish(step, rc == 0, rc == 0 ? "Cloud Shell ready" : NULL);
+        }
         if (rc != 0) { environment_free(&env); keymanager_free(&km); free(priv_path); free(pub_str); return -1; }
     }
 

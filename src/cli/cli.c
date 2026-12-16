@@ -735,7 +735,10 @@ int cli_main(int argc, char **argv)
         rc = 1;
     } else if (rc != 0) {
         fprintf(stderr, "Error: %s\n", gs_error());
-        rc = 1;
+        /* A positive status is a real remote command exit code: keep it so
+         * `gshell run` can be used in scripts.  Internal failures are negative
+         * (GS_ERR_*) and collapse to 1. */
+        if (rc < 0) rc = 1;
     }
     return finish(rc, &p, rest, argv, 1);
 }

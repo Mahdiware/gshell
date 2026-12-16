@@ -10,6 +10,9 @@ typedef struct {
     int color;
     int out_tty;
     int err_tty;
+    /* `gshell run` silences the final success line of Cloud Shell progress
+     * steps; progress itself is unchanged.  Reset by ui_init(). */
+    int quiet_ready;
     pthread_mutex_t mu;
 } UI;
 
@@ -52,6 +55,8 @@ Step *ui_step_start_static(UI *u, const char *label);
 void ui_step_update(Step *s, const char *status);
 /* Stop the spinner, clear its line, then optionally print one final line. */
 void ui_step_finish(Step *s, int ok, const char *final_label);
+/* Stop and release a step without printing any final line at all. */
+void ui_step_finish_silent(Step *s);
 /* Formatting helpers (malloc'd results). */
 char *ui_bytes(long long n);
 char *ui_short_duration(double seconds);

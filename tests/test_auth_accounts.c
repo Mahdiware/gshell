@@ -44,6 +44,7 @@ typedef struct {
     int calls;
     int had_token;          /* request carried a token= field */
     char method[16];
+    char last_url[512];
 } MockHttp;
 
 static MockHttp mock;
@@ -77,9 +78,10 @@ int __wrap_gs_http_request(const char *url, const char *method, const char *body
 int __wrap_gs_http_request(const char *url, const char *method, const char *body,
                            const char *const *headers, int timeout, HttpResult *out)
 {
-    (void)url; (void)headers; (void)timeout;
+    (void)headers; (void)timeout;
     mock.calls++;
     snprintf(mock.method, sizeof(mock.method), "%s", method ? method : "");
+    snprintf(mock.last_url, sizeof(mock.last_url), "%s", url ? url : "");
     mock.had_token = body && strstr(body, "token=") ? 1 : 0;
     memset(out, 0, sizeof(*out));
     out->status = mock.status;
@@ -111,17 +113,30 @@ static int mock_cp_calls;
 static int mock_forward_calls;
 static size_t mock_forward_n;
 static char mock_forward_args[128];
+/* Read-only diagnostic probes.  NULL means "command unavailable" so tests can
+ * cover a missing gcloud without ever contacting a real machine. */
+static const char *mock_probe_whoami;
+static const char *mock_probe_gcloud_account;
+static const char *mock_probe_gcloud_project;
+static const char *mock_probe_auth_list;
+/* Remote command output and status, injected by the ssh_run_command stub. */
+static const char *mock_run_stdout;
+static const char *mock_run_stderr;
+static int mock_run_rc;
+static int mock_connect_announce; /* 1 = session banner requested by the caller */
 
-int __wrap_connect_cloud_shell(SSHClient *out);
+int __wrap_connect_cloud_shell(SSHClient *out, int announce);
 int __wrap_ssh_interactive_ex(SSHClient *c, const char *project,
                               const KeepAliveSettings *settings, int verbose);
 int __wrap_ssh_run_command(SSHClient *c, const char *command, const char *project);
 int __wrap_cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_run);
 int __wrap_cmd_forward(char **args, size_t n);
+int __wrap_ssh_capture(SSHClient *c, const char *command, char **stdout_text);
 
-int __wrap_connect_cloud_shell(SSHClient *out)
+int __wrap_connect_cloud_shell(SSHClient *out, int announce)
 {
     mock_connect_calls++;
+    mock_connect_announce = announce;
     if (mock_connect_delay_ms > 0) usleep((useconds_t)mock_connect_delay_ms * 1000);
     if (out) {
         memset(out, 0, sizeof(*out));
@@ -146,13 +161,31 @@ int __wrap_ssh_run_command(SSHClient *c, const char *command, const char *projec
 {
     (void)c; (void)command; (void)project;
     mock_run_calls++;
-    return 0;
+    if (mock_run_stdout) fputs(mock_run_stdout, stdout);
+    if (mock_run_stderr) fputs(mock_run_stderr, stderr);
+    fflush(stdout);
+    fflush(stderr);
+    if (mock_run_rc > 0) gs_error_set("Process exited with status %d", mock_run_rc);
+    return mock_run_rc;
 }
 
 int __wrap_cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_run)
 {
     (void)args; (void)n; (void)recursive; (void)expand; (void)sync; (void)dry_run;
     mock_cp_calls++;
+    return 0;
+}
+
+int __wrap_ssh_capture(SSHClient *c, const char *command, char **stdout_text)
+{
+    (void)c;
+    const char *text = NULL;
+    if (strstr(command, "whoami")) text = mock_probe_whoami;
+    else if (strstr(command, "config get-value account")) text = mock_probe_gcloud_account;
+    else if (strstr(command, "config get-value project")) text = mock_probe_gcloud_project;
+    else if (strstr(command, "auth list")) text = mock_probe_auth_list;
+    if (!text) { gs_error_set("remote command is unavailable"); return -1; }
+    *stdout_text = gs_strdup(text);
     return 0;
 }
 
@@ -176,6 +209,7 @@ static void mock_http(int rc, int status, const char *body)
     mock.calls = 0;
     mock.had_token = 0;
     mock.method[0] = '\0';
+    mock.last_url[0] = '\0';
 }
 
 static char root_dir[4096];
@@ -1247,6 +1281,10 @@ static void reset_session_mocks(int connect_rc, int interactive_rc)
     mock_connect_calls = 0;
     mock_interactive_calls = 0;
     mock_run_calls = 0;
+    mock_run_stdout = NULL;
+    mock_run_stderr = NULL;
+    mock_run_rc = 0;
+    mock_connect_announce = -1;
     mock_cp_calls = 0;
     mock_forward_calls = 0;
     mock_forward_n = 0;
@@ -1481,6 +1519,596 @@ static void test_keep_alive_config_ownership(void)
     gs_error_clear();
 }
 
+/* ---------- output capture for diagnostics and remote commands ---------- */
+static int saved_out_fd = -1;
+static int saved_err_fd2 = -1;
+
+static void capture_path(char *out, size_t sz, const char *template)
+{
+    char *p = gs_join_path(root_dir, template);
+    if (strlen(p) >= sz) exit(2);
+    strcpy(out, p);
+    free(p);
+}
+
+static char *read_capture(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    unlink(path);
+    if (!f) return gs_strdup("");
+    char *buf = gs_malloc(16384);
+    size_t n = fread(buf, 1, 16383, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void begin_stdout_capture(char *out_path, size_t out_sz)
+{
+    capture_path(out_path, out_sz, "diag-out-XXXXXX");
+    int fd = mkstemp(out_path);
+    if (fd < 0) {
+        fprintf(stderr, "cannot create stdout capture: %s\n", strerror(errno)); exit(2);
+    }
+    close(fd);
+    saved_out_fd = dup(STDOUT_FILENO);
+    if (!freopen(out_path, "w", stdout)) {
+        fprintf(stderr, "cannot redirect stdout: %s\n", strerror(errno)); exit(2);
+    }
+}
+
+static char *end_stdout_capture(const char *out_path)
+{
+    fflush(stdout);
+    if (saved_out_fd >= 0) {
+        dup2(saved_out_fd, STDOUT_FILENO);
+        close(saved_out_fd);
+        saved_out_fd = -1;
+    }
+    return read_capture(out_path);
+}
+
+/* Capture both streams: remote command stdout and stderr must stay distinct. */
+static void begin_dual_capture(char *out_path, size_t out_sz, char *err_path, size_t err_sz)
+{
+    begin_stdout_capture(out_path, out_sz);
+    capture_path(err_path, err_sz, "diag-err-XXXXXX");
+    int fd = mkstemp(err_path);
+    if (fd < 0) {
+        fprintf(stderr, "cannot create stderr capture: %s\n", strerror(errno)); exit(2);
+    }
+    close(fd);
+    saved_err_fd2 = dup(STDERR_FILENO);
+    if (!freopen(err_path, "w", stderr)) {
+        fprintf(stderr, "cannot redirect stderr: %s\n", strerror(errno)); exit(2);
+    }
+}
+
+static void end_dual_capture(const char *out_path, const char *err_path,
+                             char **out, char **err)
+{
+    fflush(stdout);
+    fflush(stderr);
+    if (saved_err_fd2 >= 0) {
+        dup2(saved_err_fd2, STDERR_FILENO);
+        close(saved_err_fd2);
+        saved_err_fd2 = -1;
+    }
+    if (saved_out_fd >= 0) {
+        dup2(saved_out_fd, STDOUT_FILENO);
+        close(saved_out_fd);
+        saved_out_fd = -1;
+    }
+    *out = read_capture(out_path);
+    *err = read_capture(err_path);
+}
+
+/* The API resource name is what actually identifies the environment's owner. */
+static char *environment_json(const char *email)
+{
+    /* Cloud Shell derives a Linux login from the account's local part. */
+    const char *at = strchr(email, '@');
+    size_t local_len = at ? (size_t)(at - email) : strlen(email);
+    char user[256];
+    snprintf(user, sizeof(user), "%.*s", (int)local_len, email);
+    char *out = NULL;
+    if (asprintf(&out,
+                 "{\"name\":\"users/%s/environments/default\",\"state\":\"RUNNING\","
+                 "\"sshHost\":\"ssh.example.test\",\"sshUsername\":\"linux_%s\","
+                 "\"sshPort\":22,\"publicKeys\":[]}", email, user) < 0) out = NULL;
+    return out;
+}
+
+static void add_test_account(const char *email, const char *access_token)
+{
+    Token t = test_token(email);
+    free(t.access_token);
+    t.access_token = gs_strdup(access_token);
+    CHECK(accounts_add(accounts_current(), &t, email) == 0, "add %s: %s", email, gs_error());
+    token_free(&t);
+}
+
+static void test_account_to_connection_mapping(void)
+{
+    init_config("identity_account_mapping");
+    add_test_account("alice@example.com", "ALICE_ACCESS_SENTINEL");
+    add_test_account("bob@example.com", "BOB_ACCESS_SENTINEL");
+    Accounts *a = accounts_current();
+    CHECK(accounts_set_default(a, "alice@example.com") == 0, "set default: %s", gs_error());
+
+    /* Explicit -a selection must drive the API request for that account. */
+    accounts_set_active(a, "bob@example.com");
+    char *json = environment_json("bob@example.com");
+    mock_http(0, 200, json);
+    CloudClient client;
+    memset(&client, 0, sizeof(client));
+    CHECK(cloud_client_init(&client) == 0, "bob client init: %s", gs_error());
+    CHECK(client.token.email && gs_email_equal(client.token.email, "bob@example.com"),
+          "bob token lost its account binding: '%s'", client.token.email ? client.token.email : "(null)");
+    Environment env;
+    memset(&env, 0, sizeof(env));
+    CHECK(cloud_get_environment(&client, &env) == 0, "bob environment: %s", gs_error());
+    CHECK(strstr(mock.last_url, "users/bob@example.com/environments/default") != NULL,
+          "wrong environment URL for bob: '%s'", mock.last_url);
+    CHECK(strstr(mock.last_url, "alice") == NULL, "another account leaked into URL: '%s'", mock.last_url);
+    environment_free(&env);
+    cloud_client_free(&client);
+    free(json);
+
+    /* Clearing the process-local selection must fall back to the default. */
+    accounts_set_active(a, NULL);
+    json = environment_json("alice@example.com");
+    mock_http(0, 200, json);
+    memset(&client, 0, sizeof(client));
+    CHECK(cloud_client_init(&client) == 0, "default client init: %s", gs_error());
+    CHECK(client.token.email && gs_email_equal(client.token.email, "alice@example.com"),
+          "default token binding: '%s'", client.token.email ? client.token.email : "(null)");
+    memset(&env, 0, sizeof(env));
+    CHECK(cloud_get_environment(&client, &env) == 0, "default environment: %s", gs_error());
+    CHECK(strstr(mock.last_url, "users/alice@example.com/environments/default") != NULL,
+          "default account not used: '%s'", mock.last_url);
+    environment_free(&env);
+    cloud_client_free(&client);
+    free(json);
+
+    /* An unknown account must fail instead of falling back to the default. */
+    char *ghost_json = environment_json("alice@example.com");
+    mock_http(0, 200, ghost_json);
+    accounts_set_active(a, NULL);
+    setup_cli();
+    char *argv[] = { "gshell", "-a", "ghost@example.com", "status", NULL };
+    int rc = cli_main(4, argv);
+    CHECK(rc != 0, "unknown account unexpectedly succeeded");
+    CHECK(mock.calls == 0, "unknown account still reached the Cloud Shell API");
+    free(ghost_json);
+    gs_error_clear();
+}
+
+static void test_token_email_survives_refresh(void)
+{
+    init_config("identity_refresh_binding");
+    Token expired = test_token("refresh@example.com");
+    expired.expiry = time(NULL) - 100;
+    CHECK(accounts_add(accounts_current(), &expired, "refresh@example.com") == 0,
+          "add: %s", gs_error());
+    token_free(&expired);
+    accounts_set_active(accounts_current(), "refresh@example.com");
+    setup_cli();
+
+    mock_http(0, 200, "{\"access_token\":\"TEST_REFRESHED_TOKEN\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+    Token out;
+    token_init(&out);
+    CHECK(auth_get_token(&out) == 0, "refresh failed: %s", gs_error());
+    CHECK(out.email && gs_email_equal(out.email, "refresh@example.com"),
+          "refreshed token lost its account: '%s'", out.email ? out.email : "(null)");
+    CHECK(out.access_token && gs_streq(out.access_token, "TEST_REFRESHED_TOKEN"),
+          "refreshed access token missing");
+    token_free(&out);
+    gs_error_clear();
+}
+
+static void test_environment_account_check(void)
+{
+    Environment e;
+    memset(&e, 0, sizeof(e));
+    e.name = gs_strdup("users/bob@example.com/environments/default");
+    CHECK(cloud_environment_account_check(&e, "bob@example.com") == 0, "matching account rejected");
+    CHECK(cloud_environment_account_check(&e, "alice@example.com") == -1, "mismatch not detected");
+    CHECK(error_has("belongs to"), "mismatch error unclear: %s", gs_error());
+    gs_error_clear();
+    environment_free(&e);
+
+    memset(&e, 0, sizeof(e));
+    e.name = gs_strdup("users/me/environments/default");
+    CHECK(cloud_environment_account_check(&e, "bob@example.com") == 0,
+          "unverifiable environment treated as mismatch");
+    environment_free(&e);
+}
+
+static int has_field(const char *log, const char *label, const char *value)
+{
+    char expected[512];
+    snprintf(expected, sizeof(expected), "  %-22s %s\n", label, value);
+    return strstr(log, expected) != NULL;
+}
+
+static void set_probes(const char *who, const char *gcloud)
+{
+    mock_probe_whoami = who;
+    mock_probe_gcloud_account = gcloud;
+    /* Deliberately not probed: status must not issue unnecessary commands. */
+    mock_probe_gcloud_project = NULL;
+    mock_probe_auth_list = NULL;
+}
+
+/* The consolidated status command must present every diagnostic section and
+ * prove both verifications using real API/probe evidence.  Mocked services
+ * prove the mapping logic only, never a live Google account identity. */
+static void test_status_comprehensive(void)
+{
+    init_config("status_comprehensive");
+    add_test_account("alice@example.com", "ALICE_ACCESS_SENTINEL");
+    add_test_account("bob@example.com", "BOB_ACCESS_SENTINEL");
+    accounts_set_default(accounts_current(), "alice@example.com");
+    accounts_set_active(accounts_current(), "bob@example.com");
+    reset_session_mocks(0, 0);
+    char *json = environment_json("bob@example.com");
+    mock_http(0, 200, json);
+    set_probes("testing_bob", "bob@example.com");
+
+    setup_cli();
+    cli_ctx.project = gs_strdup("my-project");
+    char out[8192];
+    char *log;
+    begin_stdout_capture(out, sizeof(out));
+    int rc = cmd_status();
+    log = end_stdout_capture(out);
+
+    CHECK(rc == 0, "status rc=%d: %s", rc, gs_error());
+    CHECK(strstr(log, "Cloud Shell Status\n\n") != NULL, "status title missing: '%s'", log);
+    CHECK(strstr(log, "Account\n") != NULL && strstr(log, "Environment\n") != NULL &&
+          strstr(log, "SSH\n") != NULL && strstr(log, "Remote Identity\n") != NULL,
+          "status sections missing: '%s'", log);
+    CHECK(has_field(log, "Selected account", "bob@example.com"), "selected account: '%s'", log);
+    CHECK(has_field(log, "Cloud Shell account", "bob@example.com"), "API account: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Match"), "API verdict: '%s'", log);
+    CHECK(has_field(log, "Project", "my-project"), "project: '%s'", log);
+    CHECK(has_field(log, "State", "Running"), "state: '%s'", log);
+    CHECK(has_field(log, "Login", "linux_bob"), "SSH login: '%s'", log);
+    CHECK(has_field(log, "Host", "ssh.example.test"), "SSH host: '%s'", log);
+    CHECK(has_field(log, "Port", "22"), "SSH port: '%s'", log);
+    CHECK(has_field(log, "Public keys", "0 registered"), "public keys: '%s'", log);
+    CHECK(has_field(log, "Linux user", "testing_bob"), "remote Linux user: '%s'", log);
+    CHECK(has_field(log, "Google account", "bob@example.com"), "remote Google account: '%s'", log);
+    CHECK(count_substr(log, "Account verification   Match") == 2,
+          "expected two Match verdicts: '%s'", log);
+    CHECK(mock_connect_calls == 1 && mock_connect_announce == 0,
+          "status must open one quiet SSH connection: calls=%d announce=%d",
+          mock_connect_calls, mock_connect_announce);
+    CHECK(mock.calls == 1, "status made %d API calls; expected one read", mock.calls);
+    CHECK(strstr(log, "TEST_ACCESS") == NULL && strstr(log, "ALICE_ACCESS") == NULL &&
+          strstr(log, "BOB_ACCESS") == NULL, "status leaked credential material");
+    free(log);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    free(json);
+    gs_error_clear();
+}
+
+/* A Cloud Shell environment owned by another Google account is a confirmed
+ * mismatch: report it, never silently select that other account, and do not
+ * open an SSH connection to it. */
+static void test_status_environment_ownership(void)
+{
+    init_config("status_ownership");
+    add_test_account("alice@example.com", "ALICE_ACCESS_SENTINEL");
+    add_test_account("bob@example.com", "BOB_ACCESS_SENTINEL");
+    accounts_set_default(accounts_current(), "alice@example.com");
+    accounts_set_active(accounts_current(), "bob@example.com");
+    reset_session_mocks(0, 0);
+    char *json = environment_json("alice@example.com");
+    mock_http(0, 200, json);
+    set_probes("testing_alice", "alice@example.com");
+
+    setup_cli();
+    cli_ctx.project = gs_strdup("my-project");
+    char out[8192];
+    char *log;
+    begin_stdout_capture(out, sizeof(out));
+    int rc = cmd_status();
+    log = end_stdout_capture(out);
+
+    CHECK(rc != 0, "environment owned by another account was accepted");
+    CHECK(has_field(log, "Selected account", "bob@example.com"), "selection lost: '%s'", log);
+    CHECK(has_field(log, "Cloud Shell account", "alice@example.com"), "API owner missing: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Mismatch"), "mismatch not shown: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Not verifiable"),
+          "remote identity not marked unverifiable: '%s'", log);
+    CHECK(error_has("belongs to alice@example.com, but bob@example.com is selected"),
+          "ownership error missing: %s", gs_error());
+    CHECK(mock_connect_calls == 0, "connected to a mismatched environment");
+    CHECK(mock_run_calls == 0, "remote command issued on mismatched environment");
+    free(log);
+    free(cli_ctx.project);
+    cli_ctx.project = NULL;
+    free(json);
+    gs_error_clear();
+}
+
+/* Remote evidence is reported separately from API ownership: a mismatching
+ * gcloud account fails, while missing/unset gcloud is only "Not verifiable". */
+static void test_status_remote_identity_verdicts(void)
+{
+    init_config("status_remote_verdicts");
+    add_test_account("bob@example.com", "BOB_ACCESS_SENTINEL");
+    accounts_set_active(accounts_current(), "bob@example.com");
+    reset_session_mocks(0, 0);
+    char *json = environment_json("bob@example.com");
+    mock_http(0, 200, json);
+    char out[8192];
+    char *log;
+    int rc;
+
+    set_probes("testing_bob", "alice@example.com");
+    setup_cli();
+    begin_stdout_capture(out, sizeof(out));
+    rc = cmd_status();
+    log = end_stdout_capture(out);
+    CHECK(rc != 0, "mismatched gcloud identity was accepted");
+    CHECK(has_field(log, "Account verification", "Mismatch"), "remote mismatch not shown: '%s'", log);
+    CHECK(has_field(log, "Google account", "alice@example.com"), "remote account missing: '%s'", log);
+    CHECK(error_has("active gcloud account alice@example.com does not match"),
+          "mismatch error missing: %s", gs_error());
+    free(log);
+
+    /* Missing gcloud: graceful, never a successful verification. */
+    set_probes("testing_bob", NULL);
+    setup_cli();
+    begin_stdout_capture(out, sizeof(out));
+    rc = cmd_status();
+    log = end_stdout_capture(out);
+    CHECK(rc == 0, "missing gcloud should not fail status: %s", gs_error());
+    CHECK(has_field(log, "Google account", "not available"), "missing gcloud shown as account: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Not verifiable"),
+          "missing gcloud not marked unverifiable: '%s'", log);
+    CHECK(has_field(log, "Linux user", "testing_bob"), "whoami lost: '%s'", log);
+    free(log);
+
+    /* Unverifiable remote identity: no whoami and an unset gcloud account. */
+    set_probes(NULL, "(unset)");
+    setup_cli();
+    begin_stdout_capture(out, sizeof(out));
+    rc = cmd_status();
+    log = end_stdout_capture(out);
+    CHECK(rc == 0, "unset gcloud should not fail status: %s", gs_error());
+    CHECK(has_field(log, "Linux user", "not available"), "missing whoami shown as user: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Not verifiable"),
+          "unset gcloud not marked unverifiable: '%s'", log);
+    free(log);
+
+    /* A "users/me" API name is unverifiable, not a fabricated match. */
+    free(json);
+    json = environment_json("me");
+    mock_http(0, 200, json);
+    set_probes("testing_bob", "bob@example.com");
+    setup_cli();
+    begin_stdout_capture(out, sizeof(out));
+    rc = cmd_status();
+    log = end_stdout_capture(out);
+    CHECK(rc == 0, "unverifiable API owner should not fail status: %s", gs_error());
+    CHECK(has_field(log, "Cloud Shell account", "not available"), "me not treated as unverifiable: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Not verifiable"),
+          "API unverifiable not reported: '%s'", log);
+    CHECK(has_field(log, "Account verification", "Match"),
+          "gcloud evidence must still be reported: '%s'", log);
+    free(log);
+
+    free(json);
+    gs_error_clear();
+}
+
+/* Selection is centralized: -a must drive the API URL and the report, and an
+ * unknown account must fail before any API call instead of using the default. */
+static void test_status_account_selection(void)
+{
+    init_config("status_selection");
+    add_test_account("alice@example.com", "ALICE_ACCESS_SENTINEL");
+    add_test_account("bob@example.com", "BOB_ACCESS_SENTINEL");
+    accounts_set_default(accounts_current(), "alice@example.com");
+    accounts_set_active(accounts_current(), NULL);
+    reset_session_mocks(0, 0);
+    char *json = environment_json("bob@example.com");
+    mock_http(0, 200, json);
+    set_probes("testing_bob", "bob@example.com");
+
+    setup_cli();
+    char out[8192];
+    char *log;
+    char *argv[] = { "gshell", "-a", "bob@example.com", "status", NULL };
+    begin_stdout_capture(out, sizeof(out));
+    int rc = cli_main(4, argv);
+    log = end_stdout_capture(out);
+    CHECK(rc == 0, "selected status rc=%d: %s", rc, gs_error());
+    CHECK(has_field(log, "Selected account", "bob@example.com"), "-a selection lost: '%s'", log);
+    CHECK(strstr(mock.last_url, "users/bob@example.com/environments/default") != NULL,
+          "wrong account URL: '%s'", mock.last_url);
+    CHECK(strstr(mock.last_url, "alice") == NULL, "default account leaked: '%s'", mock.last_url);
+    free(log);
+
+    /* Unknown account: no fallback to the default, no Cloud Shell API call. */
+    free(json);
+    json = environment_json("alice@example.com");
+    mock_http(0, 200, json);
+    accounts_set_active(accounts_current(), NULL);
+    setup_cli();
+    char *ghost[] = { "gshell", "-a", "ghost@example.com", "status", NULL };
+    begin_stdout_capture(out, sizeof(out));
+    rc = cli_main(4, ghost);
+    free(end_stdout_capture(out));
+    CHECK(rc != 0, "unknown account unexpectedly succeeded");
+    CHECK(mock.calls == 0, "unknown account reached the API (%d calls)", mock.calls);
+    free(json);
+    gs_error_clear();
+}
+
+/* gshell identity is gone: no dispatch, no help, no completion entry. */
+static void test_identity_command_removed(void)
+{
+    init_config("no_identity_command");
+
+    setup_cli();
+    char err[4096];
+    begin_scripted_input("", err, sizeof(err));
+    char *argv[] = { "gshell", "identity", NULL };
+    int rc = cli_main(2, argv);
+    char *log = end_scripted_input(err);
+    CHECK(rc != 0, "removed identity command unexpectedly succeeded");
+    CHECK(strstr(log, "unknown command \"identity\"") != NULL,
+          "identity was not rejected as unknown: '%s'", log);
+    CHECK(strstr(log, "\tidentity") == NULL, "identity still suggested: '%s'", log);
+    free(log);
+
+    setup_cli();
+    char hout[8192];
+    begin_stdout_capture(hout, sizeof(hout));
+    char *help_argv[] = { "gshell", "help", NULL };
+    rc = cli_main(2, help_argv);
+    char *help = end_stdout_capture(hout);
+    CHECK(rc == 0, "help rc=%d", rc);
+    CHECK(strstr(help, "gshell identity") == NULL && strstr(help, "\n  identity ") == NULL,
+          "help still documents identity: '%s'", help);
+    free(help);
+
+    char cout[8192];
+    begin_stdout_capture(cout, sizeof(cout));
+    char *comp_argv[] = { "gshell", "__complete", "", NULL };
+    rc = cli_main(3, comp_argv);
+    char *comp = end_stdout_capture(cout);
+    CHECK(rc == 0, "completion rc=%d", rc);
+    CHECK(strstr(comp, "identity") == NULL, "completion still offers identity: '%s'", comp);
+    free(comp);
+    gs_error_clear();
+}
+
+/* A successful `gshell run` must emit only the remote command's own output. */
+static void check_no_success_noise(const char *out, const char *err)
+{
+    static const char *const banned[] = {
+        "Cloud Shell ready",
+        "Cloud Shell session established successfully",
+        "Elapsed time",
+        "✓"
+    };
+    for (size_t i = 0; i < sizeof(banned) / sizeof(banned[0]); i++) {
+        CHECK(strstr(out, banned[i]) == NULL && strstr(err, banned[i]) == NULL,
+              "run printed '%s': stdout='%s' stderr='%s'", banned[i], out, err);
+    }
+}
+
+/* Remote command execution: real stdout/stderr, exact exit status, no banner,
+ * and a distinct error when the SSH connection itself fails. */
+static void test_run_remote_output(void)
+{
+    init_config("run_output");
+    add_test_account("runner@example.com", "RUNNER_ACCESS_SENTINEL");
+    accounts_set_active(accounts_current(), "runner@example.com");
+    mock_http(0, 200, "{}");
+
+    char out[8192], err[8192];
+    char *so = NULL, *se = NULL;
+    int rc;
+
+    reset_session_mocks(0, 0);
+    mock_run_stdout = "/home/testing_mohaan\n";
+    setup_cli();
+    begin_dual_capture(out, sizeof(out), err, sizeof(err));
+    char *pwd[] = { "gshell", "run", "pwd", NULL };
+    rc = cli_main(3, pwd);
+    end_dual_capture(out, err, &so, &se);
+    CHECK(rc == 0, "run rc=%d", rc);
+    CHECK(strstr(so, "/home/testing_mohaan") != NULL, "remote stdout missing: '%s'", so);
+    check_no_success_noise(so, se);
+    CHECK(mock_connect_calls == 1 && mock_connect_announce == 0,
+          "run did not request a quiet connection");
+    CHECK(mock_run_calls == 1, "remote command was not executed");
+    free(so); free(se);
+
+    reset_session_mocks(0, 0);
+    mock_run_stdout = "partial output\n";
+    mock_run_stderr = "remote warning\n";
+    setup_cli();
+    begin_dual_capture(out, sizeof(out), err, sizeof(err));
+    char *warn[] = { "gshell", "run", "emit", NULL };
+    rc = cli_main(3, warn);
+    end_dual_capture(out, err, &so, &se);
+    CHECK(rc == 0, "run with stderr rc=%d", rc);
+    CHECK(strstr(so, "partial output") != NULL, "stdout lost: '%s'", so);
+    CHECK(strstr(se, "remote warning") != NULL, "stderr lost: '%s'", se);
+    check_no_success_noise(so, se);
+    free(so); free(se);
+
+    reset_session_mocks(0, 0);
+    mock_run_stdout = "before failure\n";
+    mock_run_stderr = "fatal: bad revision\n";
+    mock_run_rc = 42;
+    setup_cli();
+    begin_dual_capture(out, sizeof(out), err, sizeof(err));
+    char *fail[] = { "gshell", "run", "git", "fail", NULL };
+    rc = cli_main(4, fail);
+    end_dual_capture(out, err, &so, &se);
+    CHECK(rc == 42, "remote exit status not preserved: rc=%d", rc);
+    CHECK(strstr(so, "before failure") != NULL, "stdout lost on failure: '%s'", so);
+    CHECK(strstr(se, "fatal: bad revision") != NULL, "stderr lost on failure: '%s'", se);
+    CHECK(strstr(se, "Process exited with status 42") != NULL,
+          "execution error missing: '%s'", se);
+    free(so); free(se);
+
+    reset_session_mocks(-1, 0);
+    mock_run_stdout = "must not appear\n";
+    setup_cli();
+    begin_dual_capture(out, sizeof(out), err, sizeof(err));
+    char *connfail[] = { "gshell", "run", "pwd", NULL };
+    rc = cli_main(3, connfail);
+    end_dual_capture(out, err, &so, &se);
+    CHECK(rc != 0, "SSH connection failure unexpectedly succeeded");
+    CHECK(mock_run_calls == 0, "remote command ran after connection failure");
+    CHECK(strstr(so, "must not appear") == NULL, "remote output after connection failure");
+    CHECK(strstr(se, "mock SSH connection failure") != NULL,
+          "connection error missing: '%s'", se);
+    free(so); free(se);
+    gs_error_clear();
+}
+
+/* The primitive that suppresses the "Cloud Shell ready (9.0s)" line must emit
+ * no final text, while the ordinary finish used by other commands must still
+ * print its label. */
+static void test_step_finish_silent(void)
+{
+    UI u;
+    ui_init(&u, 0, 1);
+    char out[4096];
+    char *log;
+
+    begin_scripted_input("", out, sizeof(out));
+    Step *quiet = ui_step_start(&u, "Starting Cloud Shell");
+    ui_step_finish_silent(quiet);
+    log = end_scripted_input(out);
+    CHECK(strstr(log, "Cloud Shell ready") == NULL, "silent finish printed a label: '%s'", log);
+    CHECK(strstr(log, "✓") == NULL, "silent finish printed a check mark: '%s'", log);
+    CHECK(strstr(log, "Elapsed time") == NULL, "silent finish printed elapsed time: '%s'", log);
+    CHECK(strstr(log, "done.") == NULL, "silent finish printed 'done.': '%s'", log);
+    free(log);
+
+    begin_scripted_input("", out, sizeof(out));
+    Step *normal = ui_step_start(&u, "Starting Cloud Shell");
+    ui_step_finish(normal, 1, "Cloud Shell ready");
+    log = end_scripted_input(out);
+    CHECK(strstr(log, "Cloud Shell ready") != NULL,
+          "normal finish lost the label other commands rely on: '%s'", log);
+    free(log);
+    ui_destroy(&u);
+}
+
 static void test_duration_formatting(void)
 {
     expect_duration(0.0, "Less than a second");
@@ -1534,6 +2162,16 @@ int main(void)
     test_session_timing_opt_in();
     test_elapsed_print_once();
     test_keep_alive_config_ownership();
+    test_account_to_connection_mapping();
+    test_token_email_survives_refresh();
+    test_environment_account_check();
+    test_status_comprehensive();
+    test_status_environment_ownership();
+    test_status_remote_identity_verdicts();
+    test_status_account_selection();
+    test_identity_command_removed();
+    test_run_remote_output();
+    test_step_finish_silent();
     test_duration_formatting();
 
     printf("gshell unit tests: %d checks, %d failed\n", checks_run, checks_failed);

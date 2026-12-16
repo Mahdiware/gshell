@@ -290,13 +290,19 @@ int auth_get_token(Token *out)
         free(email);
         return rc;
     }
+    /* The registry's canonical address is the account identity for the whole
+     * lifecycle.  A refresh response never carries it, so keep it explicitly:
+     * without this, a refreshed Token loses its account binding and every
+     * downstream identity check would have to guess from process-local state. */
+    const char *canonical = email ? email : loaded.email;
     if (auth_token_valid(&loaded)) {
         token_free(out);
         *out = loaded;
         memset(&loaded, 0, sizeof(loaded));
+        if (!out->email && canonical) out->email = gs_strdup(canonical);
         /* Re-persist every successfully loaded token, even when no refresh
          * was needed. */
-        rc = auth_save_token(out, email ? email : out->email);
+        rc = auth_save_token(out, canonical);
         free(email);
         return rc;
     }
@@ -319,7 +325,8 @@ int auth_get_token(Token *out)
         token_free(out);
         *out = refreshed;
         memset(&refreshed, 0, sizeof(refreshed));
-        rc = auth_save_token(out, email ? email : loaded.email);
+        if (!out->email && canonical) out->email = gs_strdup(canonical);
+        rc = auth_save_token(out, canonical);
     }
     token_free(&refreshed);
     token_free(&loaded);

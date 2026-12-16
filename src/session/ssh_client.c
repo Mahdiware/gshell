@@ -841,7 +841,9 @@ static int finish_channel(SSHClient *c, LIBSSH2_CHANNEL *ch)
     }
     if (status > 0) {
         gs_error_set("Process exited with status %d", status);
-        return -1;
+        /* Return the real exit status so `gshell run` preserves it for
+         * scripts.  cli_main keeps positive statuses as the process status. */
+        return status;
     }
     return 0;
 }
