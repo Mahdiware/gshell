@@ -50,6 +50,7 @@ static const Candidate root_flags[] = {
     { "--keep-alive", "-k", "Execute the configured remote command at this interval (s/m/h)" },
     { "--no-color", NULL, "Disable colored output" },
     { "--project", NULL, "Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)" },
+    { "--time", "-t", "Report SSH session elapsed time on exit" },
     { "--verbose", NULL, "Show detailed output" },
     { "--version", "-v", "version for gshell" },
 };

@@ -20,7 +20,9 @@ int app_config_save(const AppConfig *c);
 
 /* Load just the keep-alive section, keeping the settings even when they are
  * invalid.  Used when a CLI interval overrides the stored one: the configured
- * command must still be reused, while an invalid interval is discarded. */
+ * command must still be reused, while an invalid interval is discarded.
+ * `out` must be initialized (or zeroed): any previous contents are released
+ * before the loaded values replace them. */
 int config_load_keep_alive_unvalidated(KeepAliveSettings *out);
 
 /* Google Cloud project ID: 6-30 chars, starts lowercase, ends letter/digit. */

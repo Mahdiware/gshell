@@ -81,7 +81,9 @@ TEST_BIN := $(BUILD_DIR)/test_auth_accounts
 # Google credentials are needed.  Production binaries keep the real transport.
 TEST_WRAP := -Wl,--wrap=gs_http_request \
              -Wl,--wrap=gs_http_request_with_options \
-             -Wl,--wrap=rename -Wl,--wrap=unlinkat
+             -Wl,--wrap=rename -Wl,--wrap=unlinkat \
+             -Wl,--wrap=connect_cloud_shell -Wl,--wrap=ssh_interactive_ex \
+             -Wl,--wrap=ssh_run_command -Wl,--wrap=cmd_cp -Wl,--wrap=cmd_forward
 
 # SSH linker wrappers
 SSH_WRAPS := \

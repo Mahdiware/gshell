@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "../session/port_forward.h"
+#include "../utils/duration.h"
 
 /* Keep-alive is activated by config.json's enabled flag or by a transient CLI
  * interval.  The CLI interval overrides the configured one for this run only;
@@ -51,16 +52,33 @@ int cmd_session(void)
 
     SSHClient ssh;
     memset(&ssh, 0, sizeof(ssh));
+
+    /* Opt-in timing starts immediately before the SSH connection is
+     * established and covers the whole interactive session.  No timer is
+     * armed without --time/-t, so the default path gains no output. */
+    int timing = cli_ctx.time_session;
+    if (timing) gs_session_timer_start();
+
     int rc = connect_cloud_shell(&ssh);
     if (rc != 0) {
+        /* The connection was never established: this is not a completed
+         * interactive session, so no banner and no elapsed time. */
         keep_alive_settings_free(&ka);
         free(project);
         return rc;
     }
+
     int irc = ssh_interactive_ex(&ssh, project, ka.enabled ? &ka : NULL, cli_ctx.verbose);
     ssh_close(&ssh);
     keep_alive_settings_free(&ka);
     free(project);
+
+    if (timing) {
+        /* Remote output may have left a partial line on a line-buffered
+         * stdout; flush it before writing the summary to stderr. */
+        fflush(stdout);
+        gs_print_elapsed(stderr);
+    }
     return irc;
 }
 

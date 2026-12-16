@@ -98,6 +98,76 @@ int __wrap_gs_http_request_with_options(const char *url, const char *method,
     return __wrap_gs_http_request(url, method, body, headers, timeout, out);
 }
 
+/* ---------- SSH session boundary stubs ----------
+ * These replace the real connection at link time so CLI timing tests exercise
+ * the session lifecycle without credentials, network or a terminal. */
+static int mock_connect_rc;
+static int mock_interactive_rc;
+static int mock_connect_delay_ms;
+static int mock_connect_calls;
+static int mock_interactive_calls;
+static int mock_run_calls;
+static int mock_cp_calls;
+static int mock_forward_calls;
+static size_t mock_forward_n;
+static char mock_forward_args[128];
+
+int __wrap_connect_cloud_shell(SSHClient *out);
+int __wrap_ssh_interactive_ex(SSHClient *c, const char *project,
+                              const KeepAliveSettings *settings, int verbose);
+int __wrap_ssh_run_command(SSHClient *c, const char *command, const char *project);
+int __wrap_cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_run);
+int __wrap_cmd_forward(char **args, size_t n);
+
+int __wrap_connect_cloud_shell(SSHClient *out)
+{
+    mock_connect_calls++;
+    if (mock_connect_delay_ms > 0) usleep((useconds_t)mock_connect_delay_ms * 1000);
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->sock = (libssh2_socket_t)-1; /* ssh_close must not close stdin */
+    }
+    if (mock_connect_rc != 0) {
+        gs_error_set("mock SSH connection failure");
+        return mock_connect_rc;
+    }
+    return 0;
+}
+
+int __wrap_ssh_interactive_ex(SSHClient *c, const char *project,
+                              const KeepAliveSettings *settings, int verbose)
+{
+    (void)c; (void)project; (void)settings; (void)verbose;
+    mock_interactive_calls++;
+    return mock_interactive_rc;
+}
+
+int __wrap_ssh_run_command(SSHClient *c, const char *command, const char *project)
+{
+    (void)c; (void)command; (void)project;
+    mock_run_calls++;
+    return 0;
+}
+
+int __wrap_cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_run)
+{
+    (void)args; (void)n; (void)recursive; (void)expand; (void)sync; (void)dry_run;
+    mock_cp_calls++;
+    return 0;
+}
+
+int __wrap_cmd_forward(char **args, size_t n)
+{
+    mock_forward_calls++;
+    mock_forward_n = n;
+    mock_forward_args[0] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        if (i) strncat(mock_forward_args, " ", sizeof(mock_forward_args) - strlen(mock_forward_args) - 1);
+        strncat(mock_forward_args, args[i], sizeof(mock_forward_args) - strlen(mock_forward_args) - 1);
+    }
+    return 0;
+}
+
 static void mock_http(int rc, int status, const char *body)
 {
     mock.rc = rc;
@@ -1148,6 +1218,269 @@ static void test_base64_variants(void)
     free(decoded);
 }
 
+/* ---------- opt-in SSH session elapsed-time reporting ----------
+ * The completion banner has always gone to stderr, which the scripted-input
+ * helper captures.  Linker stubs above make each CLI invocation deterministic. */
+static int count_substr(const char *text, const char *needle)
+{
+    int n = 0;
+    size_t len = strlen(needle);
+    if (!len) return 0;
+    for (const char *p = text; (p = strstr(p, needle)) != NULL; p += len) n++;
+    return n;
+}
+
+static int run_cli(char **argv, int argc, char **log_out)
+{
+    char out[4096];
+    begin_scripted_input("", out, sizeof(out));
+    int rc = cli_main(argc, argv);
+    *log_out = end_scripted_input(out);
+    return rc;
+}
+
+static void reset_session_mocks(int connect_rc, int interactive_rc)
+{
+    mock_connect_rc = connect_rc;
+    mock_interactive_rc = interactive_rc;
+    mock_connect_delay_ms = 0;
+    mock_connect_calls = 0;
+    mock_interactive_calls = 0;
+    mock_run_calls = 0;
+    mock_cp_calls = 0;
+    mock_forward_calls = 0;
+    mock_forward_n = 0;
+    mock_forward_args[0] = '\0';
+    gs_error_clear();
+}
+
+static void test_session_timing_opt_in(void)
+{
+    init_config("cli_session_timing");
+    Accounts *a = accounts_current();
+    Token tok = test_token("cli-timing@example.com");
+    CHECK(accounts_add(a, &tok, "cli-timing@example.com") == 0, "add: %s", gs_error());
+    token_free(&tok);
+
+    char *log = NULL;
+    int rc;
+
+    /* 1. Default connection: the session runs, but nothing is reported. */
+    reset_session_mocks(0, 0);
+    char *argv_default[] = { "gshell", NULL };
+    rc = run_cli(argv_default, 1, &log);
+    CHECK(rc == 0, "default session rc=%d", rc);
+    CHECK(mock_connect_calls == 1 && mock_interactive_calls == 1,
+          "default session did not reach the SSH boundary");
+    CHECK(count_substr(log, "GShell finished") == 0, "default session printed completion banner");
+    CHECK(count_substr(log, "Elapsed time") == 0, "default session printed elapsed time");
+    free(log);
+
+    /* 2. --time enables the banner, exactly once. */
+    reset_session_mocks(0, 0);
+    char *argv_time[] = { "gshell", "--time", NULL };
+    rc = run_cli(argv_time, 2, &log);
+    CHECK(rc == 0, "--time session rc=%d", rc);
+    CHECK(mock_interactive_calls == 1, "--time did not run the interactive session");
+    CHECK(count_substr(log, "GShell finished") == 1, "--time banner count != 1: '%s'", log);
+    CHECK(count_substr(log, "Elapsed time:") == 1, "--time elapsed count != 1: '%s'", log);
+    /* The mocked session is effectively instantaneous: check the short form. */
+    CHECK(strstr(log, "Elapsed time: Less than a second") != NULL,
+          "very short session text missing: '%s'", log);
+    free(log);
+
+    /* 3. -t is the short alias. */
+    reset_session_mocks(0, 0);
+    char *argv_short[] = { "gshell", "-t", NULL };
+    rc = run_cli(argv_short, 2, &log);
+    CHECK(rc == 0, "-t session rc=%d", rc);
+    CHECK(mock_interactive_calls == 1, "-t did not run the interactive session");
+    CHECK(count_substr(log, "GShell finished") == 1, "-t banner count != 1: '%s'", log);
+    CHECK(count_substr(log, "Elapsed time:") == 1, "-t elapsed count != 1: '%s'", log);
+    free(log);
+
+    /* The flag works with an explicitly selected account, too. */
+    reset_session_mocks(0, 0);
+    char *argv_pos[] = { "gshell", "cli-timing", "--time", NULL };
+    rc = run_cli(argv_pos, 3, &log);
+    CHECK(rc == 0, "positional account session rc=%d", rc);
+    CHECK(count_substr(log, "GShell finished") == 1, "positional account lost timing: '%s'", log);
+    free(log);
+
+    reset_session_mocks(0, 0);
+    char *argv_a[] = { "gshell", "-a", "cli-timing@example.com", "--time", NULL };
+    rc = run_cli(argv_a, 4, &log);
+    CHECK(rc == 0, "-a account session rc=%d", rc);
+    CHECK(count_substr(log, "GShell finished") == 1, "-a account lost timing: '%s'", log);
+    free(log);
+
+    /* 7. A failed connection never reports a completed interactive session. */
+    reset_session_mocks(-1, 0);
+    char *argv_fail[] = { "gshell", "--time", NULL };
+    rc = run_cli(argv_fail, 2, &log);
+    CHECK(rc != 0, "failed connection unexpectedly succeeded");
+    CHECK(mock_connect_calls == 1 && mock_interactive_calls == 0,
+          "interactive session started after connection failure");
+    CHECK(count_substr(log, "GShell finished") == 0,
+          "connection failure printed completion banner: '%s'", log);
+    CHECK(count_substr(log, "Elapsed time") == 0,
+          "connection failure printed elapsed time: '%s'", log);
+    free(log);
+
+    /* 4-6. Non-interactive commands stay silent, even when given --time. */
+    mock_http(0, 200, "{}");
+    reset_session_mocks(0, 0);
+    char *argv_help[] = { "gshell", "help", "--time", NULL };
+    rc = run_cli(argv_help, 3, &log);
+    CHECK(rc == 0, "help rc=%d", rc);
+    CHECK(count_substr(log, "GShell finished") == 0, "help printed completion banner");
+    free(log);
+
+    mock_http(0, 200, "{}");
+    reset_session_mocks(0, 0);
+    char *argv_status[] = { "gshell", "status", "--time", NULL };
+    rc = run_cli(argv_status, 3, &log);
+    CHECK(rc == 0, "status rc=%d", rc);
+    CHECK(count_substr(log, "GShell finished") == 0, "status printed completion banner");
+    free(log);
+
+    reset_session_mocks(0, 0);
+    char *argv_run[] = { "gshell", "run", "echo hi", "--time", NULL };
+    rc = run_cli(argv_run, 4, &log);
+    CHECK(rc == 0, "run rc=%d", rc);
+    CHECK(mock_run_calls == 1 && mock_interactive_calls == 0, "run did not use the command path");
+    CHECK(count_substr(log, "GShell finished") == 0, "run printed completion banner");
+    free(log);
+
+    /* cp is non-interactive too, even with the flag present. */
+    reset_session_mocks(0, 0);
+    char *argv_cp[] = { "gshell", "cp", "a", "b", "--time", NULL };
+    rc = run_cli(argv_cp, 5, &log);
+    CHECK(rc == 0 && mock_cp_calls == 1, "cp rc=%d calls=%d", rc, mock_cp_calls);
+    CHECK(count_substr(log, "GShell finished") == 0, "cp printed completion banner");
+    free(log);
+
+    /* -t must not swallow a forwarding spec, nor start a timer for forward. */
+    reset_session_mocks(0, 0);
+    char *argv_forward[] = { "gshell", "forward", "8000", "-t", NULL };
+    rc = run_cli(argv_forward, 4, &log);
+    CHECK(rc == 0 && mock_forward_calls == 1, "forward rc=%d calls=%d", rc, mock_forward_calls);
+    CHECK(mock_forward_n == 1 && strstr(mock_forward_args, "8000") != NULL,
+          "-t consumed the forward spec: n=%zu args='%s'", mock_forward_n, mock_forward_args);
+    CHECK(count_substr(log, "GShell finished") == 0, "forward printed completion banner");
+    free(log);
+
+    reset_session_mocks(0, 0);
+    char *argv_forward_bare[] = { "gshell", "forward", "-t", NULL };
+    rc = run_cli(argv_forward_bare, 3, &log);
+    CHECK(rc != 0 && mock_forward_calls == 0, "bare forward -t should report a missing spec");
+    CHECK(count_substr(log, "GShell finished") == 0, "bare forward printed completion banner");
+    free(log);
+
+    /* The measured duration really spans connection + session setup. */
+    reset_session_mocks(0, 0);
+    mock_connect_delay_ms = 1100;
+    char *argv_delayed[] = { "gshell", "--time", NULL };
+    rc = run_cli(argv_delayed, 2, &log);
+    CHECK(rc == 0, "delayed session rc=%d", rc);
+    CHECK(strstr(log, "Elapsed time: Less than a second") == NULL,
+          "1.1s connect was not measured: '%s'", log);
+    CHECK(count_substr(log, "GShell finished") == 1, "delayed session banner count != 1");
+    free(log);
+
+    /* An established session that ends abnormally still reports once. */
+    reset_session_mocks(0, -1);
+    gs_error_set("simulated network interruption");
+    char *argv_abnormal[] = { "gshell", "--time", NULL };
+    rc = run_cli(argv_abnormal, 2, &log);
+    CHECK(rc != 0 && mock_interactive_calls == 1, "abnormal session rc=%d", rc);
+    CHECK(count_substr(log, "GShell finished") == 1, "abnormal session banner count != 1: '%s'", log);
+    free(log);
+
+    /* Authentication failure happens before any connection: stay silent. */
+    reset_session_mocks(0, 0);
+    char *argv_bad_account[] = { "gshell", "-a", "no-such-account@example.com", "--time", NULL };
+    rc = run_cli(argv_bad_account, 4, &log);
+    CHECK(rc != 0 && mock_connect_calls == 0, "bad account rc=%d connects=%d", rc, mock_connect_calls);
+    CHECK(count_substr(log, "GShell finished") == 0, "auth failure printed completion banner");
+    free(log);
+
+    /* A failed connection must not poison the next timed session. */
+    reset_session_mocks(-1, 0);
+    char *argv_fail_again[] = { "gshell", "--time", NULL };
+    rc = run_cli(argv_fail_again, 2, &log);
+    CHECK(rc != 0, "repeat failure unexpectedly succeeded");
+    CHECK(count_substr(log, "GShell finished") == 0, "repeat failure printed a banner");
+    free(log);
+
+    reset_session_mocks(0, 0);
+    char *argv_after_fail[] = { "gshell", "--time", NULL };
+    rc = run_cli(argv_after_fail, 2, &log);
+    CHECK(rc == 0, "session after failure rc=%d", rc);
+    CHECK(count_substr(log, "GShell finished") == 1, "session after failure banner count != 1");
+    free(log);
+
+    mock_connect_rc = 0;
+    mock_interactive_rc = 0;
+}
+
+static void test_elapsed_print_once(void)
+{
+    char out[4096];
+    begin_scripted_input("", out, sizeof(out));
+    gs_session_timer_start();
+    gs_print_elapsed(stderr);
+    gs_print_elapsed(stderr);
+    char *log = end_scripted_input(out);
+    CHECK(count_substr(log, "GShell finished") == 1,
+          "repeated print produced more than one banner: '%s'", log);
+    CHECK(strstr(log, "Elapsed time: Less than a second") != NULL,
+          "short session text missing: '%s'", log);
+    free(log);
+}
+
+static void write_config_text(const char *text)
+{
+    char *dir = auth_config_root();
+    CHECK(gs_ensure_dir(dir, 0700) == 0, "cannot create config directory");
+    free(dir);
+    char *path = auth_config_path();
+    FILE *f = path ? fopen(path, "wb") : NULL;
+    CHECK(f != NULL, "cannot open config.json for writing");
+    if (f) { fputs(text, f); fclose(f); }
+    free(path);
+}
+
+static void test_keep_alive_config_ownership(void)
+{
+    init_config("keepalive_ownership");
+    KeepAliveSettings ka;
+
+    /* Valid stored settings must survive the ownership transfer intact. */
+    write_config_text("{\"keep_alive\":{\"enabled\":true,\"command\":\"echo alive\",\"interval\":\"5m\"}}");
+    setup_cli();
+    memset(&ka, 0, sizeof(ka));
+    CHECK(session_keep_alive_settings(&ka) == 0, "valid keep-alive config rejected: %s", gs_error());
+    CHECK(ka.enabled == 1, "enabled flag lost");
+    CHECK(ka.command && strcmp(ka.command, "echo alive") == 0, "configured command lost");
+    CHECK(ka.interval == 300, "configured interval lost: %lld", ka.interval);
+    keep_alive_settings_free(&ka);
+
+    /* Malformed config plus an explicit interval: defaults must still work and
+     * the zeroed struct must not be double-freed. */
+    write_config_text("{not json");
+    setup_cli();
+    cli_ctx.keep_alive_cli = 1;
+    cli_ctx.keep_alive_cli_interval = 42;
+    memset(&ka, 0, sizeof(ka));
+    CHECK(session_keep_alive_settings(&ka) == 0, "CLI keep-alive blocked by bad config: %s", gs_error());
+    CHECK(ka.enabled == 1 && ka.interval == 42, "CLI interval not applied");
+    CHECK(ka.command && strcmp(ka.command, GS_KA_DEFAULT_COMMAND) == 0, "default command lost");
+    keep_alive_settings_free(&ka);
+    setup_cli();
+    gs_error_clear();
+}
+
 static void test_duration_formatting(void)
 {
     expect_duration(0.0, "Less than a second");
@@ -1155,11 +1488,15 @@ static void test_duration_formatting(void)
     expect_duration(-5.0, "Less than a second");
     expect_duration(1.0, "1 second");
     expect_duration(20.0, "20 seconds");
+    expect_duration(38.0, "38 seconds");
     expect_duration(59.9, "59 seconds");
     expect_duration(60.0, "1 minute");
+    expect_duration(61.0, "1 minute and 1 second");
     expect_duration(140.0, "2 minutes and 20 seconds");
     expect_duration(3600.0, "1 hour");
+    expect_duration(3660.0, "1 hour and 1 minute");
     expect_duration(3900.0, "1 hour and 5 minutes");
+    expect_duration(8100.0, "2 hours and 15 minutes");
     expect_duration(86400.0, "1 day");
     expect_duration(93600.0, "1 day and 2 hours");
     expect_duration(90061.0, "1 day and 1 hour and 1 minute and 1 second");
@@ -1194,6 +1531,9 @@ int main(void)
     test_progress_helpers();
     test_rfc3339_formatting();
     test_base64_variants();
+    test_session_timing_opt_in();
+    test_elapsed_print_once();
+    test_keep_alive_config_ownership();
     test_duration_formatting();
 
     printf("gshell unit tests: %d checks, %d failed\n", checks_run, checks_failed);

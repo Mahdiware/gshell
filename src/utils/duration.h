@@ -3,11 +3,15 @@
 
 #include "gshell.h"
 
-/* Record the process start time from a monotonic clock.  Called once from
- * main(); safe to call more than once (the first call wins). */
+/* Record a start time from a monotonic clock, if one is not set yet. */
 void gs_elapsed_start(void);
 
-/* Seconds elapsed since gs_elapsed_start(), clamped at zero. */
+/* Re-arm the timer for one interactive session.  This takes a fresh monotonic
+ * timestamp and clears the one-shot completion banner, so each timed session
+ * is measured on its own and reports exactly once. */
+void gs_session_timer_start(void);
+
+/* Seconds elapsed since the most recent start, clamped at zero. */
 double gs_elapsed_seconds(void);
 
 /* Human-readable duration (malloc'd): "Less than a second", "1 second",

@@ -228,6 +228,10 @@ int app_config_save(const AppConfig *c)
 int config_load_keep_alive_unvalidated(KeepAliveSettings *out)
 {
     if (!out) return -1;
+    /* The struct is replaced wholesale below; release anything the caller
+     * already initialized so repeated session setups do not leak. */
+    keep_alive_settings_free(out);
+    memset(out, 0, sizeof(*out));
     AppConfig c;
     app_config_init(&c);
     if (app_config_load(&c) != 0) {

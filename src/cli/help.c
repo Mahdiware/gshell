@@ -5,6 +5,7 @@ static const char *global_flags =
     "  -a, --account string   Google account email or prefix to use\n"
     "      --no-color         Disable colored output\n"
     "      --project string   Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)\n"
+    "  -t, --time             Report SSH session elapsed time on exit\n"
     "      --verbose          Show detailed output\n";
 
 static const char *commands =
@@ -28,6 +29,7 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
           "  gshell -k 10m                   # keep the session alive every 10 minutes\n"
           "  gshell --keep-alive 30          # keep the session alive every 30 seconds\n"
           "  gshell -k 1h                    # keep the session alive every hour\n"
+          "  gshell --time                   # report SSH session elapsed time on exit\n"
           "  gshell forward 8000            # forward local 8000 to remote 8000\n"
           "  gshell forward 3000:8000       # forward local 3000 to remote 8000\n"
           "  gshell forward 8080:6077,8081:6078  # two explicit mappings\n"
@@ -43,6 +45,7 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
           "  -k, --keep-alive duration  Run the configured remote command repeatedly at this interval\n"
           "      --no-color         Disable colored output\n"
           "      --project string   Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)\n"
+          "  -t, --time             Report SSH session elapsed time on exit\n"
           "      --verbose          Show detailed output\n", out);
     if (version_flag) fputs("  -v, --version          version for gshell\n\n", out);
     else fputs("\n", out);

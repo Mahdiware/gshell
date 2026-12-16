@@ -19,6 +19,17 @@ void gs_elapsed_start(void)
     g_started = 1;
 }
 
+void gs_session_timer_start(void)
+{
+    /* Always take a fresh timestamp: the session being timed starts now,
+     * not when the process was launched.  Re-arming also makes the banner
+     * available again for this session. */
+    if (clock_gettime(CLOCK_MONOTONIC, &g_start) != 0)
+        memset(&g_start, 0, sizeof(g_start));
+    g_started = 1;
+    g_printed = 0;
+}
+
 double gs_elapsed_seconds(void)
 {
     struct timespec now;

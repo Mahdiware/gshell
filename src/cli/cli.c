@@ -5,7 +5,6 @@
 #include "../auth/accounts.h"
 #include "../session/keep_alive.h"
 #include "../terminal/selector.h"
-#include "../utils/duration.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -30,6 +29,7 @@ typedef enum {
 typedef struct {
     int verbose;
     int no_color;
+    int time;           /* -t / --time: time the interactive SSH session */
     int help;
     int version;
     int no_descriptions;
@@ -71,7 +71,8 @@ static void push_pos(Parsed *p, char *s)
 static int flag_no_opt_defval(CmdId cmd, const char *name)
 {
     if (!name) return 0;
-    if (strcmp(name, "verbose") == 0 || strcmp(name, "no-color") == 0) return 1;
+    if (strcmp(name, "verbose") == 0 || strcmp(name, "no-color") == 0 ||
+        strcmp(name, "time") == 0 || strcmp(name, "t") == 0) return 1;
     if (strcmp(name, "project") == 0 || strcmp(name, "account") == 0 || strcmp(name, "a") == 0) return 0;
     if (strcmp(name, "keep-alive") == 0 || strcmp(name, "k") == 0) return 0;
     if (cmd == CMD_CP &&
@@ -251,6 +252,8 @@ static int parse(int argc, char **argv, CmdId cmd, Parsed *p)
                 if (set_bool(&p->verbose, val, "--verbose") != 0) return -1;
             } else if (strcmp(name, "no-color") == 0) {
                 if (set_bool(&p->no_color, val, "--no-color") != 0) return -1;
+            } else if (strcmp(name, "time") == 0) {
+                if (set_bool(&p->time, val, "-t, --time") != 0) return -1;
             } else if (strcmp(name, "help") == 0) {
                 if (set_bool(&p->help, val, "-h, --help") != 0) return -1;
             } else if (strcmp(name, "version") == 0) {
@@ -300,6 +303,8 @@ static int parse(int argc, char **argv, CmdId cmd, Parsed *p)
                         return 0;
                     }
                     if (set_bool(&p->version, val, "-v, --version") != 0) return -1;
+                } else if (sh == 't') {
+                    if (set_bool(&p->time, val, "-t, --time") != 0) return -1;
                 } else if (sh == 'a') {
                     if (val) p->account = (char *)val;
                     else if (c[1]) p->account = (char *)c + 1; /* -adeveloper */
@@ -336,6 +341,7 @@ static void init_context(Parsed *p)
     memset(&cli_ctx, 0, sizeof(cli_ctx));
     cli_ctx.verbose = p->verbose;
     cli_ctx.no_color = p->no_color;
+    cli_ctx.time_session = p->time;
     cli_ctx.project = p->project ? gs_strdup(p->project) : gs_strdup("");
     cli_ctx.keep_alive_cli = p->keep_alive_set;
     cli_ctx.keep_alive_cli_interval = p->keep_alive_seconds;
@@ -583,15 +589,6 @@ static int is_accounts_cmd(CmdId cmd)
            cmd == CMD_ACCOUNTS_REMOVE;
 }
 
-/* Shell-completion generation is CLI infrastructure, not a GShell execution:
- * it emits a script and exits immediately, like --help and --version. */
-static int is_completion_cmd(CmdId cmd)
-{
-    return cmd == CMD_COMPLETION || cmd == CMD_COMPLETION_BASH ||
-           cmd == CMD_COMPLETION_ZSH || cmd == CMD_COMPLETION_FISH ||
-           cmd == CMD_COMPLETION_POWERSHELL;
-}
-
 /* Commands that act on a Cloud Shell connection need a resolved account.
  * Auth/login, account management, config, completion and help do not. */
 static int requires_account(CmdId cmd)
@@ -665,12 +662,10 @@ static int select_account(CmdId cmd, Parsed *p)
     return rc;
 }
 
-/* Every invocation leaves through this one place: the CLI context is released
- * and, for commands that actually ran, the elapsed-time summary is printed
- * exactly once.  --help/--version and the hidden completion protocol pass
- * show_duration = 0 because they exit before normal execution. */
-static int finish(int rc, int show_duration, Parsed *p, char **rest, char **argv,
-                  int ui_ready)
+/* Every invocation leaves through this one place to release the CLI context.
+ * Elapsed-time reporting is opt-in and belongs to the interactive SSH session
+ * boundary (cmd_session), never here: non-interactive commands stay silent. */
+static int finish(int rc, Parsed *p, char **rest, char **argv, int ui_ready)
 {
     if (ui_ready) ui_destroy(&cli_ctx.ui);
     free(cli_ctx.project);
@@ -680,12 +675,6 @@ static int finish(int rc, int show_duration, Parsed *p, char **rest, char **argv
         free(p->pos);
     }
     if (rest && rest != argv + 1) free(rest);
-    if (show_duration) {
-        /* Remote commands may leave a partial line on a line-buffered stdout;
-         * flush it before writing the summary to stderr. */
-        fflush(stdout);
-        gs_print_elapsed(stderr);
-    }
     return rc < 0 ? 1 : rc;
 }
 
@@ -710,28 +699,28 @@ int cli_main(int argc, char **argv)
         unknown_command_error(legacy_unknown);
         fprintf(stderr, "Error: %s\n", gs_error());
         free(legacy_unknown);
-        return finish(1, 1, NULL, rest, argv, 0);
+        return finish(1, NULL, rest, argv, 0);
     }
 
     Parsed p;
     if (parse((int)nrest, rest, cmd, &p) != 0) {
         fprintf(stderr, "Error: %s\n", gs_error());
-        return finish(1, 1, &p, rest, argv, 0);
+        return finish(1, &p, rest, argv, 0);
     }
     if (p.pending_error) {
         fprintf(stderr, "Error: %s\n", p.pending_error);
-        return finish(1, 1, &p, rest, argv, 0);
+        return finish(1, &p, rest, argv, 0);
     }
 
     /* Help is checked before version, and --help is valid on every command. */
     if (p.help) {
         init_context(&p);
         if (cmd == CMD_HELP) handle_help(&p); else print_help_for(cmd);
-        return finish(0, 0, &p, rest, argv, 1);
+        return finish(0, &p, rest, argv, 1);
     }
     if (cmd == CMD_ROOT && p.version) {
         printf("gshell version %s\n", GS_VERSION);
-        return finish(0, 0, &p, rest, argv, 0);
+        return finish(0, &p, rest, argv, 0);
     }
 
     init_context(&p);
@@ -748,5 +737,5 @@ int cli_main(int argc, char **argv)
         fprintf(stderr, "Error: %s\n", gs_error());
         rc = 1;
     }
-    return finish(rc, !is_completion_cmd(cmd), &p, rest, argv, 1);
+    return finish(rc, &p, rest, argv, 1);
 }

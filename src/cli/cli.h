@@ -15,6 +15,9 @@ typedef struct {
     /* Root-command --keep-alive/-k: transient for this execution only. */
     int keep_alive_cli;
     long long keep_alive_cli_interval;
+    /* Root-command --time/-t: report elapsed time for the interactive SSH
+     * session only.  Never applies to non-interactive commands. */
+    int time_session;
 } CliContext;
 
 extern CliContext cli_ctx;
