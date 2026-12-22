@@ -192,7 +192,10 @@ Configuration and credentials are stored locally:
 └── id_rsa.pub
 ```
 
-When `XDG_CONFIG_HOME` is set, GShell uses that directory instead.
+Set `GSHELL_CONFIG` to override the entire configuration root (absolute or
+relative path). Otherwise, when `XDG_CONFIG_HOME` is set, GShell uses
+`$XDG_CONFIG_HOME/gshell` instead of `~/.config/gshell`. A custom root is
+never mixed with or silently redirected to the default directory.
 
 Sensitive files are protected with restrictive permissions. OAuth tokens
 and private keys are not printed by normal CLI commands.
@@ -201,7 +204,8 @@ Useful environment variables:
 
   Variable                 Purpose
   ------------------------ ------------------------------
-  `XDG_CONFIG_HOME`        Configuration directory
+  `GSHELL_CONFIG`          Configuration root directory
+  `XDG_CONFIG_HOME`        Base XDG configuration directory
   `GSHELL_PROJECT`         Default Cloud Shell project
   `GSHELL_CLIENT_ID`       OAuth client ID override
   `GSHELL_CLIENT_SECRET`   OAuth client secret override

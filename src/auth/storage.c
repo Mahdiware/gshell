@@ -25,6 +25,11 @@ void token_free(Token *t)
 
 char *auth_config_root(void)
 {
+    /* GSHELL_CONFIG replaces the entire configuration root.  Both absolute and
+     * relative paths are honored, and invalid or inaccessible paths are never
+     * silently redirected to the default location. */
+    const char *override = getenv("GSHELL_CONFIG");
+    if (override && *override) return gs_strdup(override);
     const char *xdg = getenv("XDG_CONFIG_HOME");
     /* A relative XDG_CONFIG_HOME is ignored; fall back to $HOME/.config. */
     if (xdg && *xdg && xdg[0] == '/') return gs_join_path(xdg, "gshell");

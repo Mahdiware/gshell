@@ -18,7 +18,9 @@ typedef struct {
 void token_init(Token *t);
 void token_free(Token *t);
 
-/* ~/.config/gshell/... (or $XDG_CONFIG_HOME/gshell/...). */
+/* $GSHELL_CONFIG, else $XDG_CONFIG_HOME/gshell, else ~/.config/gshell.
+ * All configuration files (accounts, tokens, config.json, SSH keys) live
+ * beneath this single root. */
 char *auth_config_root(void);
 char *auth_config_path(void);
 /* Load the token file belonging to `email` (borrowed).  On success tok owns

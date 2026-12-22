@@ -60,7 +60,7 @@ typedef struct {
 void accounts_init(Accounts *a);
 void accounts_free(Accounts *a);
 
-/* ~/.config/gshell/accounts/ and its index/token files. */
+/* <config root>/accounts/ and its index/token files. */
 char *accounts_dir(void);
 char *accounts_index_path(void);
 char *accounts_token_path(const char *email);

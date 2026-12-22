@@ -7,6 +7,8 @@
 #include "../src/auth/accounts.h"
 #include "../src/auth/storage.h"
 #include "../src/cli/cli.h"
+#include "../src/cli/config_store.h"
+#include "../src/cloud/keys.h"
 #include "../src/utils/crypto.h"
 #include "../src/utils/duration.h"
 #include "../src/utils/http.h"
@@ -21,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int checks_run;
@@ -2145,8 +2148,315 @@ static void test_duration_formatting(void)
     CHECK(gs_elapsed_seconds() >= 0.0, "monotonic elapsed time went negative");
 }
 
-int main(void)
+/* ---------- GSHELL_CONFIG root override ---------- */
+
+static int path_exists(const char *path)
 {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+/* Re-exec this test binary in a child process so environment propagation
+ * across exec boundaries is exercised directly. */
+static char *subprocess_config_root(const char *exe, const char *gshell_config)
+{
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
+        close(pipefd[1]);
+        if (gshell_config) setenv("GSHELL_CONFIG", gshell_config, 1);
+        else unsetenv("GSHELL_CONFIG");
+        char *const args[] = { (char *)exe, "--print-config-root", NULL };
+        execv(exe, args);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    char buf[4096];
+    size_t n = 0;
+    ssize_t got;
+    while ((got = read(pipefd[0], buf + n, sizeof(buf) - 1 - n)) > 0) {
+        n += (size_t)got;
+        if (n + 1 >= sizeof(buf)) break;
+    }
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return NULL;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    buf[n] = '\0';
+    return gs_strdup(buf);
+}
+
+static void test_gshell_config_override(const char *exe)
+{
+    const char *saved_gshell = getenv("GSHELL_CONFIG");
+    char *keep_gshell = saved_gshell ? gs_strdup(saved_gshell) : NULL;
+    const char *saved_xdg = getenv("XDG_CONFIG_HOME");
+    char *keep_xdg = saved_xdg ? gs_strdup(saved_xdg) : NULL;
+    const char *saved_home = getenv("HOME");
+    char *keep_home = saved_home ? gs_strdup(saved_home) : NULL;
+
+#define RESTORE_CONFIG_ENV()                                                   \
+    do {                                                                       \
+        if (keep_gshell) setenv("GSHELL_CONFIG", keep_gshell, 1);               \
+        else unsetenv("GSHELL_CONFIG");                                        \
+        if (keep_xdg) setenv("XDG_CONFIG_HOME", keep_xdg, 1);                   \
+        else unsetenv("XDG_CONFIG_HOME");                                      \
+        if (keep_home) setenv("HOME", keep_home, 1);                            \
+        else unsetenv("HOME");                                                 \
+        free(keep_gshell);                                                     \
+        free(keep_xdg);                                                        \
+        free(keep_home);                                                       \
+        accounts_reload();                                                     \
+        gs_error_clear();                                                      \
+    } while (0)
+
+    /* Default resolution: XDG_CONFIG_HOME/gshell, then $HOME/.config/gshell.
+     * An empty GSHELL_CONFIG must behave exactly like an unset one. */
+    init_config("override_default");
+    char *xdg_dir = gs_strdup(getenv("XDG_CONFIG_HOME"));
+    char *default_root = auth_config_root();
+    char *expected = gs_join_path(xdg_dir, "gshell");
+    CHECK(gs_streq(default_root, expected), "default XDG root wrong: '%s'", default_root);
+    free(expected);
+
+    setenv("GSHELL_CONFIG", "", 1);
+    char *empty_root = auth_config_root();
+    CHECK(gs_streq(empty_root, default_root), "empty GSHELL_CONFIG changed root: '%s'", empty_root);
+    free(empty_root);
+
+    unsetenv("XDG_CONFIG_HOME");
+    char *fake_home = gs_join_path(root_dir, "override_fakehome");
+    setenv("HOME", fake_home, 1);
+    char *home_root = auth_config_root();
+    expected = gs_join_path(fake_home, ".config/gshell");
+    CHECK(gs_streq(home_root, expected), "$HOME default root wrong: '%s'", home_root);
+    free(expected);
+    free(home_root);
+    free(fake_home);
+
+    /* Seed the default root so isolation can be verified in both directions. */
+    setenv("XDG_CONFIG_HOME", xdg_dir, 1);
+    unsetenv("GSHELL_CONFIG");
+    if (keep_home) setenv("HOME", keep_home, 1);
+    accounts_reload();
+    Accounts a;
+    accounts_init(&a);
+    Token default_tok = test_token("default@example.com");
+    CHECK(accounts_add(&a, &default_tok, "default@example.com") == 0,
+          "seed default account failed: %s", gs_error());
+    accounts_free(&a);
+    token_free(&default_tok);
+
+    /* Custom absolute root replaces default/XDG/HOME entirely. */
+    char *custom = gs_join_path(root_dir, "override_custom");
+    setenv("GSHELL_CONFIG", custom, 1);
+    accounts_reload();
+    char *override_root = auth_config_root();
+    CHECK(gs_streq(override_root, custom), "GSHELL_CONFIG root wrong: '%s'", override_root);
+    free(override_root);
+    expected = gs_join_path(custom, "accounts");
+    char *actual_dir = accounts_dir();
+    CHECK(gs_streq(actual_dir, expected), "custom accounts dir wrong: '%s'", actual_dir);
+    free(expected);
+    free(actual_dir);
+    expected = gs_join_path(custom, "config.json");
+    char *actual_cfg = auth_config_path();
+    CHECK(gs_streq(actual_cfg, expected), "custom config.json path wrong: '%s'", actual_cfg);
+    free(expected);
+    free(actual_cfg);
+    CHECK(accounts_current()->n == 0, "custom root inherited default accounts");
+
+    /* Account and credential persistence under the custom root only. */
+    accounts_init(&a);
+    CHECK(accounts_load(&a) == GS_ERR_NO_CREDENTIALS,
+          "fresh custom root should report no credentials: %s", gs_error());
+    Token tok = test_token("custom@example.com");
+    CHECK(accounts_add(&a, &tok, "custom@example.com") == 0,
+          "account add under GSHELL_CONFIG failed: %s", gs_error());
+    CHECK(file_exists("custom@example.com"), "custom token file missing");
+    accounts_free(&a);
+
+    expected = gs_join_path(custom, "accounts/accounts.json");
+    CHECK(path_exists(expected), "custom accounts.json missing");
+    free(expected);
+    expected = gs_join_path(custom, "accounts/custom%40example.com.json");
+    CHECK(path_exists(expected), "custom account token file missing");
+    free(expected);
+    expected = gs_join_path(default_root, "accounts/custom%40example.com.json");
+    CHECK(!path_exists(expected), "custom account leaked into default root");
+    free(expected);
+    expected = gs_join_path(default_root, "accounts/default%40example.com.json");
+    CHECK(path_exists(expected), "default account data was modified");
+    free(expected);
+
+    accounts_reload();
+    Token loaded;
+    token_init(&loaded);
+    char *email = NULL;
+    CHECK(auth_load_credentials(&loaded, &email) == 0,
+          "auth_load_credentials from custom root failed: %s", gs_error());
+    CHECK(gs_streq(email, "custom@example.com"), "wrong selected account: '%s'", email ? email : "");
+    CHECK(gs_streq(loaded.access_token, tok.access_token), "custom token content mismatch");
+    free(email);
+    token_free(&loaded);
+
+    Token tok2 = test_token("custom2@example.com");
+    CHECK(auth_save_token(&tok2, "custom2@example.com") == 0,
+          "auth_save_token under GSHELL_CONFIG failed: %s", gs_error());
+    CHECK(file_exists("custom2@example.com"), "auth_save_token wrote no file");
+    expected = gs_join_path(default_root, "accounts/custom2%40example.com.json");
+    CHECK(!path_exists(expected), "auth_save_token leaked into default root");
+    free(expected);
+    token_free(&tok2);
+
+    /* config.json is read/written under the custom root only. */
+    AppConfig c;
+    app_config_init(&c);
+    free(c.project);
+    c.project = gs_strdup("custom-proj");
+    CHECK(app_config_save(&c) == 0, "app_config_save failed: %s", gs_error());
+    expected = gs_join_path(custom, "config.json");
+    CHECK(path_exists(expected), "config.json missing from custom root");
+    free(expected);
+    expected = gs_join_path(default_root, "config.json");
+    CHECK(!path_exists(expected), "config.json leaked into default root");
+    free(expected);
+    app_config_free(&c);
+    app_config_init(&c);
+    CHECK(app_config_load(&c) == 0 && gs_streq(c.project, "custom-proj"),
+          "app_config_load from custom root failed: %s", gs_error());
+    app_config_free(&c);
+
+    /* SSH keys resolve and are generated beneath the custom root only. */
+    KeyManager km;
+    CHECK(keymanager_init(&km) == 0, "keymanager_init failed: %s", gs_error());
+    CHECK(gs_streq(km.dir, custom), "keymanager root wrong: '%s'", km.dir);
+    char *priv = NULL, *pub = NULL;
+    CHECK(keymanager_get_or_create(&km, &priv, &pub) == 0,
+          "keymanager_get_or_create failed: %s", gs_error());
+    expected = gs_join_path(custom, "id_rsa");
+    CHECK(gs_streq(priv, expected), "private key path wrong: '%s'", priv ? priv : "");
+    free(expected);
+    expected = gs_join_path(custom, "id_rsa.pub");
+    CHECK(path_exists(expected) && pub && *pub, "public key missing from custom root");
+    free(expected);
+    expected = gs_join_path(default_root, "id_rsa");
+    CHECK(!path_exists(expected), "SSH key leaked into default root");
+    free(expected);
+    free(priv);
+    free(pub);
+    keymanager_free(&km);
+
+    /* Directory creation uses 0700 under the resolved root. */
+    struct stat st;
+    CHECK(stat(custom, &st) == 0 && S_ISDIR(st.st_mode), "custom root was not created");
+    CHECK((st.st_mode & 0777) == 0700, "custom root mode is %04o, expected 0700", st.st_mode & 0777);
+
+    /* Subprocess inheritance: exec'd child sees the override, and an empty
+     * override in the child falls back to the same default as the parent. */
+    char *child_root = subprocess_config_root(exe, custom);
+    CHECK(gs_streq(child_root, custom), "subprocess lost GSHELL_CONFIG: '%s'",
+          child_root ? child_root : "(null)");
+    free(child_root);
+    child_root = subprocess_config_root(exe, "");
+    expected = gs_join_path(xdg_dir, "gshell");
+    CHECK(gs_streq(child_root, expected), "subprocess empty override wrong: '%s'",
+          child_root ? child_root : "(null)");
+    free(expected);
+    free(child_root);
+
+    /* Invalid paths must fail without falling back to the default root. */
+    char *not_dir = gs_join_path(root_dir, "override_not_a_dir");
+    FILE *f = fopen(not_dir, "wb");
+    CHECK(f != NULL, "cannot create invalid-path fixture");
+    if (f) { fputc('x', f); fclose(f); }
+    accounts_init(&a);
+    setenv("GSHELL_CONFIG", not_dir, 1);
+    accounts_reload();
+    CHECK(accounts_add(&a, &tok, "invalid@example.com") == -1,
+          "regular file accepted as config root");
+    expected = gs_join_path(default_root, "accounts/invalid%40example.com.json");
+    CHECK(!path_exists(expected), "invalid root fell back to default");
+    free(expected);
+
+    char *nested = gs_join_path(not_dir, "child");
+    setenv("GSHELL_CONFIG", nested, 1);
+    accounts_reload();
+    CHECK(accounts_add(&a, &tok, "invalid2@example.com") == -1,
+          "path below a regular file accepted as config root");
+    expected = gs_join_path(default_root, "accounts/invalid2%40example.com.json");
+    CHECK(!path_exists(expected), "invalid root fell back to default");
+    free(expected);
+    accounts_free(&a);
+
+    if (geteuid() != 0) {
+        char *blocked = gs_join_path(root_dir, "override_blocked");
+        CHECK(mkdir(blocked, 0700) == 0, "cannot create permission fixture");
+        CHECK(chmod(blocked, 0000) == 0, "cannot restrict permission fixture");
+        char *inside = gs_join_path(blocked, "inner");
+        setenv("GSHELL_CONFIG", inside, 1);
+        accounts_reload();
+        accounts_init(&a);
+        CHECK(accounts_add(&a, &tok, "blocked@example.com") == -1,
+              "inaccessible config root was accepted");
+        CHECK(error_has("Permission denied"), "permission error not reported: %s", gs_error());
+        expected = gs_join_path(default_root, "accounts/blocked%40example.com.json");
+        CHECK(!path_exists(expected), "inaccessible root fell back to default");
+        free(expected);
+        accounts_free(&a);
+        chmod(blocked, 0700);
+        free(inside);
+        free(blocked);
+    }
+    free(nested);
+    free(not_dir);
+
+    /* Relative GSHELL_CONFIG paths are honored relative to the working dir. */
+    char cwd[4096];
+    CHECK(getcwd(cwd, sizeof(cwd)) != NULL, "cannot read cwd");
+    CHECK(chdir(root_dir) == 0, "cannot chdir to test root: %s", strerror(errno));
+    setenv("GSHELL_CONFIG", "rel-gshell", 1);
+    accounts_reload();
+    char *rel_root = auth_config_root();
+    CHECK(gs_streq(rel_root, "rel-gshell"), "relative root wrong: '%s'", rel_root);
+    free(rel_root);
+    accounts_init(&a);
+    CHECK(accounts_add(&a, &tok, "relative@example.com") == 0,
+          "account add under relative root failed: %s", gs_error());
+    accounts_free(&a);
+    expected = gs_join_path(root_dir, "rel-gshell/accounts/relative%40example.com.json");
+    CHECK(path_exists(expected), "relative root did not create files in cwd");
+    free(expected);
+    expected = gs_join_path(default_root, "accounts/relative%40example.com.json");
+    CHECK(!path_exists(expected), "relative root leaked into default root");
+    free(expected);
+    CHECK(chdir(cwd) == 0, "cannot restore cwd");
+
+    token_free(&tok);
+    free(custom);
+    free(xdg_dir);
+    free(default_root);
+    RESTORE_CONFIG_ENV();
+#undef RESTORE_CONFIG_ENV
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--print-config-root") == 0) {
+        char *root = auth_config_root();
+        puts(root);
+        free(root);
+        return 0;
+    }
     test_add_list_select();
     test_remove_existing();
     test_remove_active_and_default();
@@ -2187,6 +2497,7 @@ int main(void)
     test_run_remote_output();
     test_step_finish_silent();
     test_duration_formatting();
+    test_gshell_config_override(argv[0]);
 
     printf("gshell unit tests: %d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;
