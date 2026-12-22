@@ -2627,7 +2627,6 @@ typedef struct {
     const char *connect_errors[40];
     int run_script[40], run_n, run_i;
     const char *run_errors[40];
-    int interrupt_on_connect;
 } LoopMock;
 
 static int loop_connect(void *vctx, SSHClient *out)
@@ -2642,7 +2641,6 @@ static int loop_connect(void *vctx, SSHClient *out)
     int rc = i < m->connect_n ? m->connect_script[i] : 0;
     if (rc != 0) gs_error_set("%s", (i < 40 && m->connect_errors[i]) ? m->connect_errors[i] : "transient failure");
     m->active = 0;
-    if (m->interrupt_on_connect == m->connect_calls) raise(SIGINT);
     return rc;
 }
 
@@ -2749,26 +2747,91 @@ static void test_persistent_permanent_errors(void)
     }
 }
 
-static void test_persistent_ctrl_c(void)
+/* Regression: Ctrl+C must interrupt `gshell -p` immediately, including while
+ * connect_cloud_shell() is blocked in HTTP/auth/startup code.  The CLI's
+ * progress_signal handler (ui.c) must remain in place so SIGINT re-raises with
+ * SIG_DFL and gives the shell exit status 130, just like plain `gshell`. */
+typedef struct {
+    int ready_fd;
+    int block_in_connect;
+} CtrlCTestCtx;
+
+static int ctrlc_connect(void *vctx, SSHClient *out)
 {
+    CtrlCTestCtx *x = vctx;
+    memset(out, 0, sizeof(*out));
+    out->sock = (libssh2_socket_t)-1;
+    struct sigaction cur;
+    sigaction(SIGINT, NULL, &cur);
+    ssize_t ignored = write(x->ready_fd, &cur.sa_handler, sizeof(cur.sa_handler));
+    (void)ignored;
+    if (x->block_in_connect) usleep(10000000); /* simulates slow Cloud Shell prep */
+    gs_error_set("DNS resolution failed after 3 attempt(s)");
+    return -1;
+}
+
+static void check_ctrl_c_termination(int block_in_connect, const char *label)
+{
+    setup_cli();
     setenv("GSHELL_RECONNECT_BASE_MS", "2000", 1);
     setenv("GSHELL_RECONNECT_MAX_MS", "4000", 1);
-    LoopMock m;
-    memset(&m, 0, sizeof(m));
-    m.connect_script[0] = -1; m.connect_errors[0] = "DNS resolution failed"; m.connect_n = 1;
-    m.interrupt_on_connect = 1;
-    char err[4096];
-    begin_persist_stderr(err, sizeof(err));
-    PersistentCallbacks cb;
-    memset(&cb, 0, sizeof(cb));
-    cb.connect = loop_connect; cb.run = loop_run; cb.ctx = &m; cb.status_out = stderr;
-    int rc = persistent_session_run(&cb);
-    char *log = end_persist_stderr(err);
-    CHECK(rc == GS_ERR_CANCELLED, "Ctrl+C did not cancel retries: rc=%d", rc);
-    CHECK(m.connect_calls == 1 && m.run_calls == 0, "retried after Ctrl+C");
-    CHECK(strstr(log, "Persistent reconnect stopped (Ctrl+C)") != NULL,
-          "cancel message missing: '%s'", log);
-    free(log);
+
+    struct sigaction before;
+    CHECK(sigaction(SIGINT, NULL, &before) == 0, "cannot inspect SIGINT handler");
+
+    int ready[2];
+    if (pipe(ready) != 0) { CHECK(0, "%s: pipe failed", label); return; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        CHECK(0, "%s: fork failed", label);
+        close(ready[0]); close(ready[1]);
+        return;
+    }
+    if (pid == 0) {
+        close(ready[0]);
+        CtrlCTestCtx ctx = { ready[1], block_in_connect };
+        PersistentCallbacks cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.connect = ctrlc_connect;
+        cb.run = loop_run;
+        cb.ctx = &ctx;
+        cb.status_out = stderr;
+        (void)persistent_session_run(&cb);
+        _exit(0);
+    }
+    close(ready[1]);
+    void *child_handler = NULL;
+    ssize_t got = read(ready[0], &child_handler, sizeof(child_handler));
+    close(ready[0]);
+    CHECK(got == (ssize_t)sizeof(child_handler), "%s: child did not enter connect", label);
+    CHECK(child_handler == before.sa_handler,
+          "%s: persistent mode replaced the CLI's SIGINT handler", label);
+
+    usleep(50000);
+    CHECK(kill(pid, SIGINT) == 0, "%s: cannot send SIGINT", label);
+
+    int status = 0, reaped = 0, waited = 0;
+    while (waited < 1000) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) { reaped = 1; break; }
+        if (r < 0) break;
+        usleep(10000);
+        waited += 10;
+    }
+    if (!reaped) {
+        CHECK(0, "%s: SIGINT did not terminate within 1s", label);
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    } else {
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT,
+              "%s: expected termination by SIGINT (exit 130), got status 0x%x", label, status);
+    }
+}
+
+static void test_persistent_ctrl_c(void)
+{
+    check_ctrl_c_termination(1, "Ctrl+C during slow connect/authentication");
+    check_ctrl_c_termination(0, "Ctrl+C during retry backoff");
 }
 
 static void test_persistent_long_running(void)

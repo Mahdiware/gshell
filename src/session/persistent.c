@@ -3,7 +3,6 @@
 #include "../utils/util.h"
 
 #include <errno.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
@@ -15,21 +14,13 @@
 #define GS_PERSIST_MIN_MS        1
 #define GS_PERSIST_HARD_MAX_MS   600000
 
-static volatile sig_atomic_t persist_interrupted = 0;
+/* SIGINT/SIGTERM/SIGHUP are deliberately NOT intercepted here.  The CLI's
+ * progress_signal handler (installed by ui_init()) clears the progress line
+ * and re-raises with SIG_DFL so Ctrl+C terminates immediately with status 130
+ * during connect, authentication, Cloud Shell startup or retry backoff --
+ * identically to `gshell` without -p.  A deferred flag handler would be
+ * ignored by the blocking HTTP/retry/sleep loops in cloud_prepare(). */
 static int persist_in_progress = 0;
-static struct sigaction old_int, old_term, old_hup;
-static int handlers_installed = 0;
-
-static void on_persist_signal(int sig)
-{
-    (void)sig;
-    persist_interrupted = 1;
-}
-
-int persistent_is_interrupted(void)
-{
-    return persist_interrupted != 0;
-}
 
 void persistent_status(FILE *out, const char *fmt, ...)
 {
@@ -105,50 +96,23 @@ static long long backoff_ms(long long base, long long cap, int attempt)
     return d > cap ? cap : d;
 }
 
-/* Sleep in short slices so Ctrl+C stops retries promptly.  Returns 1 when
- * interrupted, 0 when the full delay elapsed. */
-static int sleep_retry(long long ms)
+/* Sleep for the backoff delay.  SIGINT terminates the process via the CLI's
+ * progress_signal handler instead of being swallowed as an EINTR here. */
+static void sleep_retry(long long ms)
 {
     while (ms > 0) {
-        if (persist_interrupted) return 1;
-        long slice = ms > 200 ? 200 : ms;
+        long long slice = ms > 200 ? 200 : ms;
         struct timespec req = { slice / 1000, (long)(slice % 1000) * 1000000L };
         struct timespec rem;
         if (nanosleep(&req, &rem) != 0) {
             if (errno == EINTR) {
-                if (persist_interrupted) return 1;
-                /* Other signals: continue with the remaining time. */
                 ms -= slice - (rem.tv_sec * 1000 + rem.tv_nsec / 1000000);
                 continue;
             }
-            return 0;
+            return;
         }
         ms -= slice;
     }
-    return persist_interrupted != 0;
-}
-
-static void install_handlers(void)
-{
-    if (handlers_installed) return;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_persist_signal;
-    sigemptyset(&sa.sa_mask);
-    /* No SA_RESTART: poll(), nanosleep() and connect() must react to Ctrl+C. */
-    sigaction(SIGINT, &sa, &old_int);
-    sigaction(SIGTERM, &sa, &old_term);
-    sigaction(SIGHUP, &sa, &old_hup);
-    handlers_installed = 1;
-}
-
-static void restore_handlers(void)
-{
-    if (!handlers_installed) return;
-    sigaction(SIGINT, &old_int, NULL);
-    sigaction(SIGTERM, &old_term, NULL);
-    sigaction(SIGHUP, &old_hup, NULL);
-    handlers_installed = 0;
 }
 
 int persistent_session_run(const PersistentCallbacks *cb)
@@ -162,8 +126,6 @@ int persistent_session_run(const PersistentCallbacks *cb)
         return -1;
     }
     persist_in_progress = 1;
-    persist_interrupted = 0;
-    install_handlers();
 
     long long base = env_ms("GSHELL_RECONNECT_BASE_MS", GS_PERSIST_BASE_MS,
                             GS_PERSIST_MIN_MS, GS_PERSIST_HARD_MAX_MS);
@@ -174,13 +136,6 @@ int persistent_session_run(const PersistentCallbacks *cb)
     int rc = -1;
 
     for (;;) {
-        if (persist_interrupted) {
-            gs_error_clear();
-            persistent_status(out, "Persistent reconnect stopped (Ctrl+C).");
-            rc = GS_ERR_CANCELLED;
-            break;
-        }
-
         SSHClient ssh;
         memset(&ssh, 0, sizeof(ssh));
         int crc = cb->connect(cb->ctx, &ssh);
@@ -204,13 +159,6 @@ int persistent_session_run(const PersistentCallbacks *cb)
             ssh_close(&ssh);
         }
 
-        if (persist_interrupted) {
-            free(reason);
-            gs_error_clear();
-            persistent_status(out, "Persistent reconnect stopped (Ctrl+C).");
-            rc = GS_ERR_CANCELLED;
-            break;
-        }
         if (persistent_error_permanent(reason)) {
             gs_error_set("persistent connection stopped: %s", reason);
             free(reason);
@@ -226,15 +174,9 @@ int persistent_session_run(const PersistentCallbacks *cb)
                           "Persistent connection interrupted (%s); reconnecting in %llds (attempt %d)...",
                           reason && *reason ? reason : "SSH disconnection", secs, attempt);
         free(reason);
-        if (sleep_retry(delay)) {
-            gs_error_clear();
-            persistent_status(out, "Persistent reconnect stopped (Ctrl+C).");
-            rc = GS_ERR_CANCELLED;
-            break;
-        }
+        sleep_retry(delay);
     }
 
-    restore_handlers();
     persist_in_progress = 0;
     return rc;
 }

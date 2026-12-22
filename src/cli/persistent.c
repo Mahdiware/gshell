@@ -303,24 +303,21 @@ static int read_status(SSHClient *c, RunCtx *x, int *status_out)
     return 1;
 }
 
-static int wait_poll(long long ms)
+static void wait_poll(long long ms)
 {
     while (ms > 0) {
-        if (persistent_is_interrupted()) return 1;
         long slice = ms > 100 ? 100 : ms;
         struct timespec req = { slice / 1000, (long)(slice % 1000) * 1000000L };
         struct timespec rem;
         if (nanosleep(&req, &rem) != 0) {
             if (errno == EINTR) {
-                if (persistent_is_interrupted()) return 1;
                 ms -= slice - (rem.tv_sec * 1000 + rem.tv_nsec / 1000000);
                 continue;
             }
-            return 0;
+            return;
         }
         ms -= slice;
     }
-    return persistent_is_interrupted();
 }
 
 static int run_session(void *vctx, SSHClient *c)
@@ -390,10 +387,7 @@ static int run_session(void *vctx, SSHClient *c)
                          "the command was not re-run to avoid duplicate execution", x->session);
             return -1;
         }
-        if (wait_poll(GS_RUN_POLL_MS)) {
-            gs_error_set("persistent session interrupted");
-            return GS_ERR_CANCELLED;
-        }
+        wait_poll(GS_RUN_POLL_MS);
     }
 }
 

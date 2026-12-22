@@ -23,9 +23,6 @@ typedef struct {
 int persistent_error_permanent(const char *msg);
 int persistent_disconnect_error(const char *msg);
 
-/* True while Ctrl+C / SIGTERM / SIGHUP interrupted a persistent session. */
-int persistent_is_interrupted(void);
-
 /* Print an informational line from the recovery loop. */
 void persistent_status(FILE *out, const char *fmt, ...);
 
