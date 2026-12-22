@@ -1,6 +1,7 @@
 #include "cli.h"
 
 #include "config_store.h"
+#include "persistent.h"
 
 #include <stdio.h>
 
@@ -58,6 +59,17 @@ int cmd_session(void)
      * armed without --time/-t, so the default path gains no output. */
     int timing = cli_ctx.time_session;
     if (timing) gs_session_timer_start();
+
+    if (cli_ctx.persistent) {
+        int prc = run_persistent_session(project, ka.enabled ? &ka : NULL);
+        keep_alive_settings_free(&ka);
+        free(project);
+        if (timing) {
+            fflush(stdout);
+            gs_print_elapsed(stderr);
+        }
+        return prc;
+    }
 
     int rc = connect_cloud_shell(&ssh, 1);
     if (rc != 0) {
@@ -138,6 +150,13 @@ int cmd_run(char **args, size_t n)
      * entire output, exactly as the remote command produced them.  This is
      * reset for every invocation by ui_init(). */
     cli_ctx.ui.quiet_ready = 1;
+    if (cli_ctx.persistent) {
+        char *command = gs_strjoin(args, n, " ");
+        int prc = run_persistent_command(command, project);
+        free(command);
+        free(project);
+        return prc;
+    }
     int rc = connect_cloud_shell(&ssh, 0);
     if (rc != 0) { free(project); return rc; }
     char *command = gs_strjoin(args, n, " ");

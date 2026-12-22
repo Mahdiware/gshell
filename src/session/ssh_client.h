@@ -36,6 +36,10 @@ int ssh_run_command(SSHClient *c, const char *command, const char *project);
  * and no second SSH connection are involved. */
 int ssh_interactive_ex(SSHClient *c, const char *project,
                        const KeepAliveSettings *keep_alive, int verbose);
+/* Like ssh_interactive_ex(), but executes `command` in the PTY instead of
+ * requesting the default login shell.  Used for persistent remote sessions. */
+int ssh_interactive_command(SSHClient *c, const char *command,
+                            const KeepAliveSettings *keep_alive, int verbose);
 /* Interactive session that owns an already-configured set of local forwards.
  * The manager is borrowed until the session ends; forwarding is driven from
  * the same I/O loop and torn down before ssh_close(). */

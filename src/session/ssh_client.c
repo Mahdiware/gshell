@@ -994,7 +994,7 @@ static void ka_log(void *ctx, const char *msg)
  * listener and direct-tcpip channel is closed while the session is alive. */
 static int interactive_impl(SSHClient *c, const char *project,
                             const KeepAliveSettings *settings, int verbose,
-                            PortForwardManager *pf)
+                            PortForwardManager *pf, const char *exec_command)
 {
     int own_pf = 0;
     if (!pf) {
@@ -1056,7 +1056,9 @@ static int interactive_impl(SSHClient *c, const char *project,
         if (own_pf) port_forward_manager_free(pf);
         return -1;
     }
-    if (project && *project) {
+    if (exec_command && *exec_command) {
+        rc = request_exec(c, ch, exec_command);
+    } else if (project && *project) {
         char *qproject = gs_shell_quote(project);
         char *cmd = NULL;
         if (asprintf(&cmd, "DEVSHELL_PROJECT_ID=%s bash -l", qproject) < 0) cmd = NULL;
@@ -1131,12 +1133,18 @@ static int interactive_impl(SSHClient *c, const char *project,
 int ssh_interactive_ex(SSHClient *c, const char *project,
                        const KeepAliveSettings *settings, int verbose)
 {
-    return interactive_impl(c, project, settings, verbose, NULL);
+    return interactive_impl(c, project, settings, verbose, NULL, NULL);
+}
+
+int ssh_interactive_command(SSHClient *c, const char *command,
+                            const KeepAliveSettings *settings, int verbose)
+{
+    return interactive_impl(c, NULL, settings, verbose, NULL, command);
 }
 
 int ssh_forward_interactive(SSHClient *c, const char *project,
                             const KeepAliveSettings *settings, int verbose,
                             PortForwardManager *pf)
 {
-    return interactive_impl(c, project, settings, verbose, pf);
+    return interactive_impl(c, project, settings, verbose, pf, NULL);
 }

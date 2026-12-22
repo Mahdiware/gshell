@@ -8,7 +8,9 @@
 #include "../src/auth/storage.h"
 #include "../src/cli/cli.h"
 #include "../src/cli/config_store.h"
+#include "../src/cli/persistent.h"
 #include "../src/cloud/keys.h"
+#include "../src/session/persistent.h"
 #include "../src/utils/crypto.h"
 #include "../src/utils/duration.h"
 #include "../src/utils/http.h"
@@ -128,9 +130,48 @@ static const char *mock_run_stderr;
 static int mock_run_rc;
 static int mock_connect_announce; /* 1 = session banner requested by the caller */
 
+/* ---------- persistent session mock state ----------
+ * All scripts are sequential; entry 0 is consumed by the first cycle. */
+typedef struct {
+    int enabled;
+    int connect_rc[32];
+    int connect_n, connect_i;
+    int interactive_rc[32];
+    int interactive_n, interactive_i;
+    int interactive_command_calls;
+    char interactive_cmds[16][512];
+    int interactive_ex_calls;
+    int ka_enabled_seen;
+    long long ka_interval_seen;
+    int tmux_available;
+    int tmux_session_alive;
+    int run_bootstrap_calls;
+    char run_bootstrap_cmds[8][1024];
+    int run_user_calls;
+    int disconnect_on_tail;
+    int tail_disconnected;
+    const char *log_content;
+    const char *log_content2;
+    int status_ready;
+    int status_ready_after_reconnect;
+    int kill_tmux_on_connect; /* connect count that simulates a reclaimed VM */
+} PersistentMock;
+
+static PersistentMock pm;
+
+static void persistent_mock_reset(void)
+{
+    memset(&pm, 0, sizeof(pm));
+    mock_connect_calls = 0;
+    pm.status_ready = -1;
+    pm.status_ready_after_reconnect = -1;
+}
+
 int __wrap_connect_cloud_shell(SSHClient *out, int announce);
 int __wrap_ssh_interactive_ex(SSHClient *c, const char *project,
                               const KeepAliveSettings *settings, int verbose);
+int __wrap_ssh_interactive_command(SSHClient *c, const char *command,
+                                   const KeepAliveSettings *settings, int verbose);
 int __wrap_ssh_run_command(SSHClient *c, const char *command, const char *project);
 int __wrap_cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_run);
 int __wrap_cmd_forward(char **args, size_t n);
@@ -145,6 +186,14 @@ int __wrap_connect_cloud_shell(SSHClient *out, int announce)
         memset(out, 0, sizeof(*out));
         out->sock = (libssh2_socket_t)-1; /* ssh_close must not close stdin */
     }
+    if (pm.enabled) {
+        int rc = pm.connect_i < pm.connect_n ? pm.connect_rc[pm.connect_i++] : 0;
+        if (pm.kill_tmux_on_connect && mock_connect_calls == pm.kill_tmux_on_connect)
+            pm.tmux_session_alive = 0;
+        if (rc == -3) gs_error_set("failed to prepare cloud shell session: cloud shell is unavailable (state: STATE_UNSPECIFIED)");
+        else if (rc != 0) gs_error_set("DNS resolution failed after 3 attempt(s): Could not resolve host");
+        return rc;
+    }
     if (mock_connect_rc != 0) {
         gs_error_set("mock SSH connection failure");
         return mock_connect_rc;
@@ -152,18 +201,67 @@ int __wrap_connect_cloud_shell(SSHClient *out, int announce)
     return 0;
 }
 
+static int persistent_next_interactive_rc(void)
+{
+    int rc = pm.interactive_i < pm.interactive_n ? pm.interactive_rc[pm.interactive_i++] : 0;
+    if (rc != 0) gs_error_set("SSH connection disconnected (mock network loss)");
+    return rc;
+}
+
 int __wrap_ssh_interactive_ex(SSHClient *c, const char *project,
                               const KeepAliveSettings *settings, int verbose)
 {
     (void)c; (void)project; (void)settings; (void)verbose;
     mock_interactive_calls++;
+    if (pm.enabled) {
+        pm.interactive_ex_calls++;
+        pm.ka_enabled_seen = settings && settings->enabled;
+        pm.ka_interval_seen = settings ? settings->interval : 0;
+        return persistent_next_interactive_rc();
+    }
     return mock_interactive_rc;
+}
+
+int __wrap_ssh_interactive_command(SSHClient *c, const char *command,
+                                   const KeepAliveSettings *settings, int verbose)
+{
+    (void)c; (void)verbose;
+    if (pm.enabled) {
+        int idx = pm.interactive_command_calls++;
+        if (idx >= 0 && idx < 16)
+            snprintf(pm.interactive_cmds[idx], sizeof(pm.interactive_cmds[idx]),
+                     "%s", command ? command : "");
+        pm.ka_enabled_seen = settings && settings->enabled;
+        pm.ka_interval_seen = settings ? settings->interval : 0;
+        if (command && strstr(command, "tmux new-session")) pm.tmux_session_alive = 1;
+        return persistent_next_interactive_rc();
+    }
+    gs_error_set("unexpected ssh_interactive_command call");
+    return -1;
 }
 
 int __wrap_ssh_run_command(SSHClient *c, const char *command, const char *project)
 {
-    (void)c; (void)command; (void)project;
+    (void)c; (void)project;
     mock_run_calls++;
+    if (pm.enabled) {
+        if (command && strstr(command, "tmux new-session -d")) {
+            int i = pm.run_bootstrap_calls++;
+            if (i >= 0 && i < 8)
+                snprintf(pm.run_bootstrap_cmds[i], sizeof(pm.run_bootstrap_cmds[i]),
+                         "%s", command);
+            pm.status_ready = -1;
+            return 0;
+        }
+        pm.run_user_calls++;
+        if (mock_run_rc < 0) gs_error_set("SSH connection lost while waiting for data");
+        if (mock_run_stdout) fputs(mock_run_stdout, stdout);
+        if (mock_run_stderr) fputs(mock_run_stderr, stderr);
+        fflush(stdout);
+        fflush(stderr);
+        if (mock_run_rc > 0) gs_error_set("Process exited with status %d", mock_run_rc);
+        return mock_run_rc;
+    }
     if (mock_run_stdout) fputs(mock_run_stdout, stdout);
     if (mock_run_stderr) fputs(mock_run_stderr, stderr);
     fflush(stdout);
@@ -182,6 +280,50 @@ int __wrap_cmd_cp(char **args, size_t n, int recursive, int expand, int sync, in
 int __wrap_ssh_capture(SSHClient *c, const char *command, char **stdout_text)
 {
     (void)c;
+    if (pm.enabled) {
+        *stdout_text = gs_strdup("");
+        if (strstr(command, "command -v tmux")) {
+            free(*stdout_text);
+            *stdout_text = gs_strdup(pm.tmux_available ? "yes" : "");
+            return 0;
+        }
+        if (strstr(command, "tmux has-session")) {
+            if (!pm.tmux_session_alive) gs_error_set("Process exited with status 1");
+            return pm.tmux_session_alive ? 0 : -1;
+        }
+        if (strstr(command, "tail -c +")) {
+            if (pm.disconnect_on_tail && !pm.tail_disconnected) {
+                pm.tail_disconnected = 1;
+                gs_error_set("SSH connection lost while waiting for data");
+                return -1;
+            }
+            const char *text = pm.tail_disconnected
+                                   ? (pm.log_content2 ? pm.log_content2 : "")
+                                   : (pm.log_content ? pm.log_content : "");
+            const char *plus = strstr(command, "tail -c +");
+            long skip = plus ? atoll(plus + 9) - 1 : 0;
+            size_t len = strlen(text);
+            if (skip < 0) skip = 0;
+            if ((size_t)skip > len) skip = (long)len;
+            free(*stdout_text);
+            *stdout_text = gs_strdup(text + skip);
+            return 0;
+        }
+        if (strstr(command, "cat ") && strstr(command, ".status")) {
+            int st = pm.status_ready >= 0 ? pm.status_ready : pm.status_ready_after_reconnect;
+            if (st >= 0) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%d\n", st);
+                free(*stdout_text);
+                *stdout_text = gs_strdup(buf);
+                return 0;
+            }
+            gs_error_set("Process exited with status 1");
+            return -1;
+        }
+        gs_error_set("Process exited with status 1");
+        return -1;
+    }
     const char *text = NULL;
     if (strstr(command, "whoami")) text = mock_probe_whoami;
     else if (strstr(command, "config get-value account")) text = mock_probe_gcloud_account;
@@ -2449,6 +2591,375 @@ static void test_gshell_config_override(const char *exe)
 #undef RESTORE_CONFIG_ENV
 }
 
+/* ---------- persistent SSH session recovery ---------- */
+
+static int persist_err_fd = -1;
+
+static void begin_persist_stderr(char *path, size_t cap)
+{
+    char *tmp = gs_join_path(root_dir, "persist-err-XXXXXX");
+    if (strlen(tmp) >= cap) exit(2);
+    strcpy(path, tmp);
+    free(tmp);
+    int fd = mkstemp(path);
+    if (fd < 0) { fprintf(stderr, "cannot create stderr capture: %s\n", strerror(errno)); exit(2); }
+    close(fd);
+    fflush(stderr);
+    persist_err_fd = dup(STDERR_FILENO);
+    if (!freopen(path, "w", stderr)) exit(2);
+}
+
+static char *end_persist_stderr(const char *path)
+{
+    fflush(stderr);
+    if (persist_err_fd >= 0) {
+        dup2(persist_err_fd, STDERR_FILENO);
+        close(persist_err_fd);
+        persist_err_fd = -1;
+    }
+    return read_capture(path);
+}
+
+typedef struct {
+    int connect_calls, run_calls;
+    int active; /* detects overlapping connect attempts */
+    int connect_script[40], connect_n, connect_i;
+    const char *connect_errors[40];
+    int run_script[40], run_n, run_i;
+    const char *run_errors[40];
+    int interrupt_on_connect;
+} LoopMock;
+
+static int loop_connect(void *vctx, SSHClient *out)
+{
+    LoopMock *m = vctx;
+    CHECK(m->active == 0, "overlapping connection attempts");
+    m->active = 1;
+    m->connect_calls++;
+    memset(out, 0, sizeof(*out));
+    out->sock = (libssh2_socket_t)-1;
+    int i = m->connect_i++;
+    int rc = i < m->connect_n ? m->connect_script[i] : 0;
+    if (rc != 0) gs_error_set("%s", (i < 40 && m->connect_errors[i]) ? m->connect_errors[i] : "transient failure");
+    m->active = 0;
+    if (m->interrupt_on_connect == m->connect_calls) raise(SIGINT);
+    return rc;
+}
+
+static int loop_run(void *vctx, SSHClient *c)
+{
+    LoopMock *m = vctx;
+    (void)c;
+    CHECK(m->active == 0, "session callback ran during connect");
+    m->run_calls++;
+    int i = m->run_i++;
+    int rc = i < m->run_n ? m->run_script[i] : 0;
+    if (rc == GS_PERSISTENT_RECONNECT)
+        gs_error_set("%s", (i < 40 && m->run_errors[i]) ? m->run_errors[i] : "SSH connection lost");
+    return rc;
+}
+
+static void test_persistent_error_classification(void)
+{
+    CHECK(persistent_error_permanent("authentication expired; run gshell accounts add") == 1,
+          "expired auth should be permanent");
+    CHECK(persistent_error_permanent("persistent connection stopped: HTTP 401 after 1 attempt(s)") == 1,
+          "401 should be permanent");
+    CHECK(persistent_error_permanent("cloud shell quota exceeded: weekly free hours are used up") == 1,
+          "quota should be permanent");
+    CHECK(persistent_error_permanent("TLS certificate verification failed") == 1,
+          "TLS verification failure should be permanent");
+    CHECK(persistent_error_permanent("DNS resolution failed after 3 attempt(s)") == 0,
+          "DNS outage should be recoverable");
+    CHECK(persistent_error_permanent("cloud shell is unavailable (state: STATE_UNSPECIFIED)") == 0,
+          "environment termination should be recoverable");
+    CHECK(persistent_error_permanent("SSH connection reset by remote host") == 0,
+          "SSH reset should be recoverable");
+    CHECK(persistent_disconnect_error("SSH connection disconnected (reset by peer)") == 1,
+          "SSH disconnect not classified");
+    CHECK(persistent_disconnect_error("Process exited with status 1") == 0,
+          "command exit status misclassified as disconnect");
+    CHECK(persistent_disconnect_error("interrupted by signal 2") == 0,
+          "local signal misclassified as disconnect");
+}
+
+static void test_persistent_recovery_loop(void)
+{
+    setenv("GSHELL_RECONNECT_BASE_MS", "600", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "1200", 1);
+    LoopMock m;
+    memset(&m, 0, sizeof(m));
+    m.connect_script[0] = -1; m.connect_errors[0] = "DNS resolution failed";
+    m.connect_script[1] = -1; m.connect_errors[1] = "connection failed";
+    m.connect_script[2] = -1; m.connect_errors[2] = "SSH connection failed after 3 attempt(s): timeout";
+    m.connect_script[3] = -1; m.connect_errors[3] = "cloud shell is unavailable (state: STATE_UNSPECIFIED)";
+    m.connect_n = 4;
+    m.run_script[0] = GS_PERSISTENT_RECONNECT; m.run_errors[0] = "SSH connection reset by remote host";
+    m.run_script[1] = 0; m.run_n = 2;
+
+    char err[4096];
+    begin_persist_stderr(err, sizeof(err));
+    PersistentCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.connect = loop_connect;
+    cb.run = loop_run;
+    cb.ctx = &m;
+    cb.status_out = stderr;
+    int rc = persistent_session_run(&cb);
+    char *log = end_persist_stderr(err);
+
+    CHECK(rc == 0, "recovery loop failed: rc=%d, gs_error=%s", rc, gs_error());
+    CHECK(m.connect_calls == 6 && m.run_calls == 2,
+          "unexpected cycles: connect=%d run=%d", m.connect_calls, m.run_calls);
+    CHECK(strstr(log, "reconnecting in 1s (attempt 1)") != NULL, "first retry status missing");
+    CHECK(strstr(log, "reconnecting in 2s (attempt 3)") != NULL, "backoff cap missing");
+    CHECK(strstr(log, "attempt 6") == NULL, "backoff did not reset after reconnect");
+    CHECK(strstr(log, "Persistent connection interrupted") != NULL, "disconnect reason missing");
+    free(log);
+}
+
+static void test_persistent_permanent_errors(void)
+{
+    setenv("GSHELL_RECONNECT_BASE_MS", "20", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "40", 1);
+    static const char *const errs[] = {
+        "authentication expired; run gshell accounts add",
+        "cloud shell quota exceeded: weekly free hours are used up",
+        "HTTP 401 after 1 attempt(s): Request had invalid authentication credentials",
+        "TLS certificate verification failed after 1 attempt(s)"
+    };
+    for (size_t i = 0; i < sizeof(errs) / sizeof(errs[0]); i++) {
+        LoopMock m;
+        memset(&m, 0, sizeof(m));
+        m.connect_script[0] = -1; m.connect_errors[0] = errs[i]; m.connect_n = 1;
+        char err[4096];
+        begin_persist_stderr(err, sizeof(err));
+        PersistentCallbacks cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.connect = loop_connect; cb.run = loop_run; cb.ctx = &m; cb.status_out = stderr;
+        int rc = persistent_session_run(&cb);
+        char *log = end_persist_stderr(err);
+        CHECK(rc == -1 && m.connect_calls == 1 && m.run_calls == 0,
+              "permanent error %zu was retried: rc=%d connect=%d", i, rc, m.connect_calls);
+        CHECK(strstr(gs_error(), "persistent connection stopped") != NULL,
+              "permanent error %zu not reported: %s", i, gs_error());
+        CHECK(strstr(log, "reconnecting") == NULL,
+              "permanent error %zu produced retry status", i);
+        free(log);
+    }
+}
+
+static void test_persistent_ctrl_c(void)
+{
+    setenv("GSHELL_RECONNECT_BASE_MS", "2000", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "4000", 1);
+    LoopMock m;
+    memset(&m, 0, sizeof(m));
+    m.connect_script[0] = -1; m.connect_errors[0] = "DNS resolution failed"; m.connect_n = 1;
+    m.interrupt_on_connect = 1;
+    char err[4096];
+    begin_persist_stderr(err, sizeof(err));
+    PersistentCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.connect = loop_connect; cb.run = loop_run; cb.ctx = &m; cb.status_out = stderr;
+    int rc = persistent_session_run(&cb);
+    char *log = end_persist_stderr(err);
+    CHECK(rc == GS_ERR_CANCELLED, "Ctrl+C did not cancel retries: rc=%d", rc);
+    CHECK(m.connect_calls == 1 && m.run_calls == 0, "retried after Ctrl+C");
+    CHECK(strstr(log, "Persistent reconnect stopped (Ctrl+C)") != NULL,
+          "cancel message missing: '%s'", log);
+    free(log);
+}
+
+static void test_persistent_long_running(void)
+{
+    setenv("GSHELL_RECONNECT_BASE_MS", "10", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "20", 1);
+    LoopMock m;
+    memset(&m, 0, sizeof(m));
+    for (int i = 0; i < 30; i++) {
+        m.run_script[i] = GS_PERSISTENT_RECONNECT;
+        m.run_errors[i] = "SSH connection disconnected (network loss)";
+    }
+    m.run_n = 31; /* final clean exit */
+    char err[4096];
+    begin_persist_stderr(err, sizeof(err));
+    PersistentCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.connect = loop_connect; cb.run = loop_run; cb.ctx = &m; cb.status_out = stderr;
+    int rc = persistent_session_run(&cb);
+    char *log = end_persist_stderr(err);
+    CHECK(rc == 0, "long-running session failed: rc=%d %s", rc, gs_error());
+    CHECK(m.connect_calls == 31 && m.run_calls == 31,
+          "long-running cycles wrong: connect=%d run=%d", m.connect_calls, m.run_calls);
+    CHECK(strstr(log, "attempt 3") == NULL, "backoff grew across long-running cycles");
+    free(log);
+}
+
+static void test_persistent_interactive_tmux(void)
+{
+    init_config("persist_interactive");
+    setup_cli();
+    setenv("GSHELL_RECONNECT_BASE_MS", "20", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "40", 1);
+    persistent_mock_reset();
+    pm.enabled = 1;
+    pm.tmux_available = 1;
+    pm.tmux_session_alive = 0;
+    pm.interactive_rc[0] = -1; /* internet disconnect */
+    pm.interactive_rc[1] = -1; /* server disconnect */
+    pm.interactive_rc[2] = 0;  /* user exit */
+    pm.interactive_n = 3;
+
+    /* Keep-alive is configured independently and must survive every cycle. */
+    cli_ctx.keep_alive_cli = 1;
+    cli_ctx.keep_alive_cli_interval = 600;
+    KeepAliveSettings ka;
+    CHECK(session_keep_alive_settings(&ka) == 0 && ka.enabled == 1,
+          "keep-alive settings rejected: %s", gs_error());
+
+    char err[4096];
+    begin_persist_stderr(err, sizeof(err));
+    int rc = run_persistent_session("my-proj", &ka);
+    char *log = end_persist_stderr(err);
+
+    CHECK(rc == 0, "persistent interactive session failed: rc=%d %s", rc, gs_error());
+    CHECK(pm.interactive_command_calls == 3 && mock_connect_calls == 3,
+          "unexpected cycle counts: commands=%d connects=%d",
+          pm.interactive_command_calls, mock_connect_calls);
+    CHECK(strstr(pm.interactive_cmds[0], "tmux new-session") != NULL,
+          "first session did not create tmux: '%s'", pm.interactive_cmds[0]);
+    CHECK(strstr(pm.interactive_cmds[1], "tmux attach-session") != NULL,
+          "first reconnect did not restore tmux: '%s'", pm.interactive_cmds[1]);
+    CHECK(strstr(pm.interactive_cmds[2], "tmux attach-session") != NULL,
+          "second reconnect did not restore tmux: '%s'", pm.interactive_cmds[2]);
+    CHECK(strstr(log, "Persistent session restored") != NULL,
+          "restoration was not reported: '%s'", log);
+    CHECK(pm.ka_enabled_seen == 1 && pm.ka_interval_seen == 600,
+          "keep-alive was not passed to the persistent session");
+    keep_alive_settings_free(&ka);
+    free(log);
+
+    /* Without tmux, recovery must clearly state that a new shell was created. */
+    persistent_mock_reset();
+    pm.enabled = 1;
+    pm.tmux_available = 0;
+    pm.interactive_rc[0] = -1;
+    pm.interactive_rc[1] = 0;
+    pm.interactive_n = 2;
+    begin_persist_stderr(err, sizeof(err));
+    rc = run_persistent_session(NULL, NULL);
+    log = end_persist_stderr(err);
+    CHECK(rc == 0, "non-tmux persistent session failed: rc=%d %s", rc, gs_error());
+    CHECK(pm.interactive_ex_calls == 2 && pm.interactive_command_calls == 0,
+          "non-tmux path used interactive_command");
+    CHECK(strstr(log, "created a new shell") != NULL,
+          "new shell not reported when tmux is unavailable: '%s'", log);
+    free(log);
+    setup_cli();
+}
+
+static void test_persistent_environment_terminated(void)
+{
+    init_config("persist_env_terminated");
+    setup_cli();
+    setenv("GSHELL_RECONNECT_BASE_MS", "20", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "40", 1);
+    persistent_mock_reset();
+    pm.enabled = 1;
+    pm.tmux_available = 1;
+    pm.tmux_session_alive = 0;
+    pm.connect_rc[1] = -3; /* cloud shell environment terminated */
+    pm.connect_n = 3;
+    pm.kill_tmux_on_connect = 2; /* reconnect after restart wipes the tmux server */
+    pm.interactive_rc[0] = -1;
+    pm.interactive_rc[1] = 0;
+    pm.interactive_n = 2;
+
+    char err[4096];
+    begin_persist_stderr(err, sizeof(err));
+    int rc = run_persistent_session("", NULL);
+    char *log = end_persist_stderr(err);
+
+    CHECK(rc == 0, "environment recovery failed: rc=%d %s", rc, gs_error());
+    CHECK(mock_connect_calls == 3, "unexpected connect count: %d", mock_connect_calls);
+    CHECK(strstr(pm.interactive_cmds[0], "tmux new-session") != NULL &&
+          strstr(pm.interactive_cmds[1], "tmux new-session") != NULL,
+          "replacement environment did not create a new tmux session");
+    CHECK(strstr(log, "created a new shell") != NULL,
+          "new shell not reported after environment termination: '%s'", log);
+    CHECK(strstr(log, "Persistent session restored") == NULL,
+          "claimed restoration of a terminated remote session");
+    free(log);
+    setup_cli();
+}
+
+static void test_persistent_run_no_duplicates(void)
+{
+    init_config("persist_run");
+    setup_cli();
+    setenv("GSHELL_RECONNECT_BASE_MS", "20", 1);
+    setenv("GSHELL_RECONNECT_MAX_MS", "40", 1);
+    persistent_mock_reset();
+    pm.enabled = 1;
+    pm.tmux_available = 1;
+    pm.tmux_session_alive = 1;
+    pm.disconnect_on_tail = 1;
+    pm.log_content = "line1\n";
+    pm.log_content2 = "line1\nline2\n";
+    pm.status_ready_after_reconnect = 7;
+
+    char out[4096], err[4096];
+    begin_stdout_capture(out, sizeof(out));
+    begin_persist_stderr(err, sizeof(err));
+    int rc = run_persistent_command("echo hello", NULL);
+    char *log = end_persist_stderr(err);
+    char *stdout_text = end_stdout_capture(out);
+
+    CHECK(rc == 7, "did not return remote command status: rc=%d %s", rc, gs_error());
+    CHECK(pm.run_bootstrap_calls == 1 && pm.run_user_calls == 0,
+          "remote command launched more than once: bootstrap=%d user=%d",
+          pm.run_bootstrap_calls, pm.run_user_calls);
+    CHECK(strstr(stdout_text, "line1\nline2\n") != NULL && count_substr(stdout_text, "line1") == 1,
+          "streamed output duplicated or missing: '%s'", stdout_text);
+    CHECK(strstr(log, "resuming output without re-running") != NULL,
+          "reconnect status missing: '%s'", log);
+    free(stdout_text);
+    free(log);
+
+    /* Terminated remote command session: no re-run, clear error. */
+    persistent_mock_reset();
+    pm.enabled = 1;
+    pm.tmux_available = 1;
+    pm.tmux_session_alive = 1;
+    pm.disconnect_on_tail = 1;
+    pm.kill_tmux_on_connect = 2;
+    begin_stdout_capture(out, sizeof(out));
+    begin_persist_stderr(err, sizeof(err));
+    rc = run_persistent_command("echo hello", NULL);
+    log = end_persist_stderr(err);
+    free(end_stdout_capture(out));
+    CHECK(rc == -1 && strstr(gs_error(), "not re-run") != NULL,
+          "terminated command did not report no re-run: %s", gs_error());
+    CHECK(pm.run_bootstrap_calls == 1, "command was re-run after environment loss");
+    free(log);
+
+    /* Without tmux, a mid-command disconnect must never re-execute the command. */
+    persistent_mock_reset();
+    pm.enabled = 1;
+    pm.tmux_available = 0;
+    mock_run_rc = -1;
+    begin_persist_stderr(err, sizeof(err));
+    rc = run_persistent_command("echo hello", NULL);
+    log = end_persist_stderr(err);
+    CHECK(rc == -1 && pm.run_user_calls == 1, "non-tmux command was re-run");
+    CHECK(strstr(log, "not re-running it to avoid duplicate execution") != NULL,
+          "no-re-run status missing: '%s'", log);
+    free(log);
+    mock_run_rc = 0;
+    setup_cli();
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--print-config-root") == 0) {
@@ -2498,6 +3009,14 @@ int main(int argc, char **argv)
     test_step_finish_silent();
     test_duration_formatting();
     test_gshell_config_override(argv[0]);
+    test_persistent_error_classification();
+    test_persistent_recovery_loop();
+    test_persistent_permanent_errors();
+    test_persistent_ctrl_c();
+    test_persistent_long_running();
+    test_persistent_interactive_tmux();
+    test_persistent_environment_terminated();
+    test_persistent_run_no_duplicates();
 
     printf("gshell unit tests: %d checks, %d failed\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

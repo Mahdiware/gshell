@@ -18,6 +18,9 @@ typedef struct {
     /* Root-command --time/-t: report elapsed time for the interactive SSH
      * session only.  Never applies to non-interactive commands. */
     int time_session;
+    /* -p/--persistent: recover SSH disconnections automatically.  Used by
+     * interactive sessions and `gshell run`; independent of keep-alive. */
+    int persistent;
 } CliContext;
 
 extern CliContext cli_ctx;
@@ -35,6 +38,8 @@ int cmd_cp(char **args, size_t n, int recursive, int expand, int sync, int dry_r
 int cmd_mount(const char *dir);
 int cmd_session(void);
 int cmd_forward(char **args, size_t n);
+int run_persistent_session(const char *project, const KeepAliveSettings *keep_alive);
+int run_persistent_command(const char *command, const char *project);
 int session_keep_alive_settings(KeepAliveSettings *out);
 char *gshell_completion_script_nodesc(const char *shell);
 int cmd_complete(char **args, size_t n, int no_desc);

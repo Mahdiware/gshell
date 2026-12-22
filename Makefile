@@ -83,6 +83,7 @@ TEST_WRAP := -Wl,--wrap=gs_http_request \
              -Wl,--wrap=gs_http_request_with_options \
              -Wl,--wrap=rename -Wl,--wrap=unlinkat \
              -Wl,--wrap=connect_cloud_shell -Wl,--wrap=ssh_interactive_ex \
+             -Wl,--wrap=ssh_interactive_command \
              -Wl,--wrap=ssh_run_command -Wl,--wrap=cmd_cp -Wl,--wrap=cmd_forward \
              -Wl,--wrap=ssh_capture
 

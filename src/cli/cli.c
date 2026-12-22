@@ -30,6 +30,7 @@ typedef struct {
     int verbose;
     int no_color;
     int time;           /* -t / --time: time the interactive SSH session */
+    int persistent;     /* -p / --persistent: recover SSH disconnections */
     int help;
     int version;
     int no_descriptions;
@@ -72,7 +73,8 @@ static int flag_no_opt_defval(CmdId cmd, const char *name)
 {
     if (!name) return 0;
     if (strcmp(name, "verbose") == 0 || strcmp(name, "no-color") == 0 ||
-        strcmp(name, "time") == 0 || strcmp(name, "t") == 0) return 1;
+        strcmp(name, "time") == 0 || strcmp(name, "t") == 0 ||
+        strcmp(name, "persistent") == 0 || strcmp(name, "p") == 0) return 1;
     if (strcmp(name, "project") == 0 || strcmp(name, "account") == 0 || strcmp(name, "a") == 0) return 0;
     if (strcmp(name, "keep-alive") == 0 || strcmp(name, "k") == 0) return 0;
     if (cmd == CMD_CP &&
@@ -254,6 +256,8 @@ static int parse(int argc, char **argv, CmdId cmd, Parsed *p)
                 if (set_bool(&p->no_color, val, "--no-color") != 0) return -1;
             } else if (strcmp(name, "time") == 0) {
                 if (set_bool(&p->time, val, "-t, --time") != 0) return -1;
+            } else if (strcmp(name, "persistent") == 0) {
+                if (set_bool(&p->persistent, val, "-p, --persistent") != 0) return -1;
             } else if (strcmp(name, "help") == 0) {
                 if (set_bool(&p->help, val, "-h, --help") != 0) return -1;
             } else if (strcmp(name, "version") == 0) {
@@ -305,6 +309,8 @@ static int parse(int argc, char **argv, CmdId cmd, Parsed *p)
                     if (set_bool(&p->version, val, "-v, --version") != 0) return -1;
                 } else if (sh == 't') {
                     if (set_bool(&p->time, val, "-t, --time") != 0) return -1;
+                } else if (sh == 'p') {
+                    if (set_bool(&p->persistent, val, "-p, --persistent") != 0) return -1;
                 } else if (sh == 'a') {
                     if (val) p->account = (char *)val;
                     else if (c[1]) p->account = (char *)c + 1; /* -adeveloper */
@@ -342,6 +348,7 @@ static void init_context(Parsed *p)
     cli_ctx.verbose = p->verbose;
     cli_ctx.no_color = p->no_color;
     cli_ctx.time_session = p->time;
+    cli_ctx.persistent = p->persistent;
     cli_ctx.project = p->project ? gs_strdup(p->project) : gs_strdup("");
     cli_ctx.keep_alive_cli = p->keep_alive_set;
     cli_ctx.keep_alive_cli_interval = p->keep_alive_seconds;

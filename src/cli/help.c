@@ -4,6 +4,7 @@ static const char *global_flags =
     "Global Flags:\n"
     "  -a, --account string   Google account email or prefix to use\n"
     "      --no-color         Disable colored output\n"
+    "  -p, --persistent       Automatically reconnect after SSH disconnections\n"
     "      --project string   Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)\n"
     "  -t, --time             Report SSH session elapsed time on exit\n"
     "      --verbose          Show detailed output\n";
@@ -29,6 +30,8 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
           "  gshell -k 10m                   # keep the session alive every 10 minutes\n"
           "  gshell --keep-alive 30          # keep the session alive every 30 seconds\n"
           "  gshell -k 1h                    # keep the session alive every hour\n"
+          "  gshell --persistent             # reconnect automatically after SSH disconnections\n"
+          "  gshell --persistent -k 10m      # recover disconnections and keep SSH active\n"
           "  gshell --time                   # report SSH session elapsed time on exit\n"
           "  gshell forward 8000            # forward local 8000 to remote 8000\n"
           "  gshell forward 3000:8000       # forward local 3000 to remote 8000\n"
@@ -44,6 +47,7 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
     fputs("  -a, --account string   Google account email or prefix to use\n"
           "  -k, --keep-alive duration  Run the configured remote command repeatedly at this interval\n"
           "      --no-color         Disable colored output\n"
+          "  -p, --persistent    Automatically reconnect after SSH disconnections\n"
           "      --project string   Cloud Shell project to activate (defaults to GSHELL_PROJECT or saved config)\n"
           "  -t, --time             Report SSH session elapsed time on exit\n"
           "      --verbose          Show detailed output\n", out);
@@ -51,8 +55,11 @@ static void root_help(FILE *out, int description, int help_flag, int version_fla
     else fputs("\n", out);
     fputs("Intervals are a positive number with an optional unit: s (seconds, the\n"
           "default), m (minutes) or h (hours), e.g. 30, 30s, 10m, 1h.\n"
-          "Keep-alive runs silently on the existing SSH connection; it maintains SSH\n"
-          "activity but cannot prevent Google from reclaiming an idle Cloud Shell VM.\n\n", out);
+          "Keep-alive maintains SSH activity by running a command on the existing\n"
+          "connection; it does not reconnect after a disconnect or prevent Google\n"
+          "from reclaiming an idle Cloud Shell VM. Persistent mode independently\n"
+          "recovers SSH disconnections and interrupted Cloud Shell environments\n"
+          "with exponential backoff, restoring a remote tmux session when available.\n\n", out);
     fputs("Use \"gshell [command] --help\" for more information about a command.\n", out);
 }
 

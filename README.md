@@ -12,6 +12,7 @@ It uses libcurl, OpenSSL, and libssh2. No language runtime is required.
 -   Multiple Google accounts and interactive account selection.
 -   Interactive SSH sessions with terminal resizing.
 -   SSH keep-alive on the existing connection.
+-   Persistent connection recovery with remote tmux session restoration.
 -   Local TCP port forwarding.
 -   Remote command execution.
 -   SFTP upload, download, recursive copy, and synchronization.
@@ -118,12 +119,30 @@ gshell cp remote:~/file.txt ./
 
 ## SSH Options
 
-Keep an SSH session active:
+Keep an SSH session active (periodic remote activity on the existing
+connection; this does not reconnect after a disconnect):
 
 ``` sh
 gshell -k 10m
 gshell --keep-alive 30s
 ```
+
+Automatically recover SSH disconnections, internet interruptions and
+reclaimed Cloud Shell environments with exponential backoff:
+
+``` sh
+gshell --persistent
+gshell --persistent --keep-alive 10m
+gshell --persistent --account developer
+gshell --persistent run "long-running command"
+```
+
+Persistent interactive sessions attach to a remote tmux session when
+available so the shell survives SSH disconnections. If the remote session is
+gone, GShell clearly reports that a new shell was created. Persistent remote
+commands are never re-run automatically after an interruption. Press Ctrl+C
+during retry waits to stop. Retry delays can be tuned with
+`GSHELL_RECONNECT_BASE_MS` and `GSHELL_RECONNECT_MAX_MS`.
 
 Forward local ports through the existing SSH connection:
 
